@@ -515,12 +515,56 @@ class TestFkVsJoinKey:
         path = _os.path.join(APP_DIR, "api_server.py")
         with open(path) as f:
             src = f.read()
-        # Scope to the fk-add function body.
+        # Scope to the fk-add function body (up to the next section banner).
         start = src.index("def add_fk_prediction(")
-        body = src[start:start + 4000]
+        body = src[start:src.index("\n# ----", start)]
         assert "MERGE INTO" in body
         assert "WHEN MATCHED THEN UPDATE" in body
         assert "_validate_fk_columns(body)" in body
+
+    def test_add_fk_prediction_stores_composite_uniqueness(self):
+        # A composite key must not keep the predicted single-column value (a
+        # false fan-out); both MERGE branches write the measured pk_uniqueness.
+        import os as _os
+        with open(_os.path.join(APP_DIR, "api_server.py")) as f:
+            src = f.read()
+        start = src.index("def add_fk_prediction(")
+        body = src[start:src.index("\n# ----", start)]
+        assert "_measure_composite_pk_uniqueness(" in body
+        assert "t.pk_uniqueness = {pk_update}" in body
+        assert "{pk_insert}, current_timestamp()" in body
+
+    def test_measure_composite_pk_uniqueness(self, monkeypatch):
+        seen = []
+
+        def fake_execute_sql(sql, **kw):
+            seen.append(sql)
+            # execute_sql returns strings for numeric columns
+            return [{"total": "100", "distinct_keys": "100" if "`txn`" in sql else "40"}]
+
+        monkeypatch.setattr(api_server, "execute_sql", fake_execute_sql)
+        v = api_server._measure_composite_pk_uniqueness(
+            "c.s.txn", "c.s.mst", "guid", "guid", "guid AND base_dt")
+        assert v == 1.0
+        assert len(seen) == 2 and all("COUNT(DISTINCT `guid`, `base_dt`)" in s for s in seen)
+        assert "FROM `c`.`s`.`txn`" in seen[0] and "FROM `c`.`s`.`mst`" in seen[1]
+
+    def test_measure_composite_pk_uniqueness_is_best_effort(self, monkeypatch):
+        def boom(sql, **kw):
+            raise RuntimeError("warehouse down")
+
+        monkeypatch.setattr(api_server, "execute_sql", boom)
+        assert api_server._measure_composite_pk_uniqueness(
+            "c.s.txn", "c.s.mst", "guid", "guid", "guid AND base_dt") is None
+        # Not a composite key -> nothing to measure.
+        assert api_server._measure_composite_pk_uniqueness(
+            "c.s.txn", "c.s.mst", "guid", "guid", "source.guid = mst.guid") is None
+
+    def test_fetch_erd_inputs_selects_composite_columns(self):
+        import inspect as _inspect
+        src = _inspect.getsource(api_server._fetch_erd_inputs)
+        assert "is_composite, join_condition" in src
+        assert "_ensure_fk_relationship_columns()" in src
 
     def test_fetch_fk_rows_excludes_join_keys(self):
         import inspect as _inspect
@@ -1882,3 +1926,58 @@ class TestCustomerContextQuoteSafety:
         assert "CAST(:priority AS INT)" in sql
         bound = {p.name: p.value for p in params}
         assert bound["priority"] == "7"  # bound as string, CAST in SQL
+
+
+class TestFkContextLines:
+    """FK section of the metric-view planner context (_build_sl_context).
+    Rows come from execute_sql, so every value is a string."""
+
+    @staticmethod
+    def _fk(src_t, src_c, dst_t, dst_c, conf="0.9", is_composite="false", join_condition=None):
+        return {"src_table": src_t, "src_column": src_c, "dst_table": dst_t, "dst_column": dst_c,
+                "final_confidence": conf, "is_composite": is_composite, "join_condition": join_condition}
+
+    def test_two_fks_to_the_same_table_are_not_merged(self):
+        lines = api_server._render_fk_context_lines([
+            self._fk("orders", "ship_addr_id", "addresses", "id"),
+            self._fk("orders", "bill_addr_id", "addresses", "id"),
+        ])
+        assert lines == [
+            "  orders.ship_addr_id = addresses.id (confidence 0.90)",
+            "  orders.bill_addr_id = addresses.id (confidence 0.90)",
+        ]
+
+    def test_string_false_is_not_composite(self):
+        # fk-add writes is_composite = FALSE; execute_sql returns it as "false".
+        lines = api_server._render_fk_context_lines([self._fk("orders", "customer_id", "customers", "id")])
+        assert lines == ["  orders.customer_id = customers.id (confidence 0.90)"]
+        assert not any("COMPOSITE" in ln for ln in lines)
+
+    def test_composite_row_renders_every_key_column_from_join_condition(self):
+        lines = api_server._render_fk_context_lines([self._fk(
+            "c.s.txn", "c.s.txn.guid", "c.s.mst", "c.s.mst.guid", conf="0.807", is_composite="true",
+            join_condition="source.guid = mst.guid AND source.base_dt = mst.base_dt")])
+        assert lines == ["  COMPOSITE KEY (2 columns -- join on ALL of them): "
+                         "c.s.txn.guid = c.s.mst.guid AND c.s.txn.base_dt = c.s.mst.base_dt (confidence 0.81)"]
+
+    def test_member_column_row_of_a_composite_key_is_dropped(self):
+        lines = api_server._render_fk_context_lines([
+            self._fk("txn", "guid", "mst", "guid", is_composite="true", join_condition="guid AND base_dt"),
+            self._fk("txn", "base_dt", "mst", "base_dt", conf="0.649"),  # a join on the date alone
+            self._fk("txn", "country_cd", "mst", "country_cd"),          # unrelated FK: kept
+        ])
+        assert lines == [
+            "  COMPOSITE KEY (2 columns -- join on ALL of them): txn.guid = mst.guid AND txn.base_dt = mst.base_dt (confidence 0.90)",
+            "  txn.country_cd = mst.country_cd (confidence 0.90)",
+        ]
+
+    def test_unparseable_composite_condition_falls_back_to_the_anchor(self):
+        lines = api_server._render_fk_context_lines([self._fk(
+            "txn", "guid", "mst", "guid", is_composite="true", join_condition="source.guid = m.guid AND m.active = 1")])
+        assert lines == ["  txn.guid = mst.guid (confidence 0.90)"]
+
+    def test_build_sl_context_selects_join_condition(self):
+        import inspect as _inspect
+        src = _inspect.getsource(api_server._build_sl_context)
+        assert "is_composite, join_condition" in src
+        assert "_render_fk_context_lines(fk_rows)" in src
