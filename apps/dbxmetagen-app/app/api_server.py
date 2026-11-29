@@ -7765,6 +7765,63 @@ def _sl_extra_sql_context(in_clause: str) -> str:
     return "\n".join(parts)
 
 
+def _render_fk_context_lines(fk_rows: list[dict]) -> list[str]:
+    """One context line per FK row for the metric-view planner.
+
+    A composite key is ONE row (is_composite + join_condition, see
+    composite_keys.py) and renders as a single predicate on every key column, so
+    the planner joins on the full key. Ordinary FKs between the same two tables
+    (orders.ship_addr_id and orders.bill_addr_id -> addresses.id) stay separate
+    lines: AND-ing them would join only rows where both point to the same row.
+    A row for one member column of a composite key on its own is dropped, as in
+    erd_recommender._build_edges -- a join on that column alone fans out.
+    execute_sql returns every value as a string, so flags go through _as_bool.
+    """
+    from dbxmetagen.composite_keys import composite_key_pairs
+    from dbxmetagen.erd_recommender import _as_bool
+
+    def _leaf(col: str) -> str:
+        # Stored column may carry an FQ path prefix; keep the final segment.
+        return (col or "").rsplit(".", 1)[-1]
+
+    def _q(col: str) -> str:
+        return f"`{col}`" if " " in col else col
+
+    def _conf(fk: dict) -> float:
+        try:
+            return float(fk.get("final_confidence"))
+        except (TypeError, ValueError):
+            return 0.0
+
+    rows = []
+    members: dict[tuple, set] = {}
+    for fk in fk_rows:
+        pairs = (composite_key_pairs(fk.get("join_condition"), fk.get("src_column"), fk.get("dst_column"))
+                 if _as_bool(fk.get("is_composite")) else [])
+        rows.append((fk, pairs))
+        if pairs:
+            key = ((fk.get("src_table") or "").lower(), (fk.get("dst_table") or "").lower())
+            members.setdefault(key, set()).update((s.lower(), d.lower()) for s, d in pairs)
+
+    lines = []
+    for fk, pairs in rows:
+        src_t, dst_t = fk.get("src_table") or "", fk.get("dst_table") or ""
+        if pairs:
+            terms = [f"{src_t}.{_q(s)} = {dst_t}.{_q(d)}" for s, d in pairs]
+            lines.append(
+                f"  COMPOSITE KEY ({len(terms)} columns -- join on ALL of them): "
+                + " AND ".join(terms) + f" (confidence {_conf(fk):.2f})"
+            )
+            continue
+        sc, dc = _leaf(fk.get("src_column")), _leaf(fk.get("dst_column"))
+        st, dt = src_t.lower(), dst_t.lower()
+        if (sc.lower(), dc.lower()) in members.get((st, dt), set()) or \
+                (dc.lower(), sc.lower()) in members.get((dt, st), set()):
+            continue
+        lines.append(f"  {src_t}.{_q(sc)} = {dst_t}.{_q(dc)} (confidence {_conf(fk):.2f})")
+    return lines
+
+
 def _build_sl_context(
     tables: list[str], cat: str, sch: str, questions: list[str] | None = None,
     business_context: str | None = None, profile_id: str | None = None,
@@ -7810,8 +7867,10 @@ def _build_sl_context(
         # so admit is_composite rows regardless of confidence -- otherwise a true
         # composite join (e.g. guid+base_dt) is hidden from the planner and the LLM
         # fabricates a partial-key join that fans out.
+        _ensure_fk_relationship_columns()
         fk_rows = execute_sql(
-            f"SELECT src_table, dst_table, src_column, dst_column, final_confidence, is_composite "
+            f"SELECT src_table, dst_table, src_column, dst_column, final_confidence, "
+            f"is_composite, join_condition "
             f"FROM {fq('fk_predictions')} WHERE is_fk = 'true' "
             f"AND (final_confidence >= 0.85 OR is_composite = TRUE) "
             f"AND (src_table IN ({in_clause}) OR dst_table IN ({in_clause}))"
@@ -7890,43 +7949,7 @@ def _build_sl_context(
 
     if fk_rows:
         parts.append("\nFOREIGN KEY RELATIONSHIPS:")
-        # Group columns by (src_table, dst_table) so a composite key renders as a
-        # SINGLE multi-column join predicate -- the planner/LLM must join on ALL key
-        # columns, not just one, or a snapshot (natural_key + date) join fans out.
-        def _leaf(col: str) -> str:
-            # Stored column may carry an FQ path prefix; keep the final segment.
-            return col.rsplit(".", 1)[-1]
-
-        fk_groups: dict[tuple, dict] = {}
-        for fk in fk_rows:
-            pair = (fk["src_table"], fk["dst_table"])
-            g = fk_groups.setdefault(pair, {"cols": [], "composite": False, "conf": []})
-            g["cols"].append((_leaf(fk["src_column"]), _leaf(fk["dst_column"])))
-            if fk.get("is_composite"):
-                g["composite"] = True
-            # final_confidence may be stored as a string -- coerce for formatting.
-            fc = fk.get("final_confidence")
-            if fc is not None:
-                try:
-                    g["conf"].append(float(fc))
-                except (TypeError, ValueError):
-                    pass
-
-        for (src_t, dst_t), g in fk_groups.items():
-            terms = []
-            for sc, dc in g["cols"]:
-                sc_d = f"`{sc}`" if " " in sc else sc
-                dc_d = f"`{dc}`" if " " in dc else dc
-                terms.append(f"{src_t}.{sc_d} = {dst_t}.{dc_d}")
-            conf = min(g["conf"]) if g["conf"] else 0.0
-            if g["composite"] or len(terms) > 1:
-                parts.append(
-                    f"  COMPOSITE KEY ({len(terms)} columns -- join on ALL of them): "
-                    + " AND ".join(terms)
-                    + f" (confidence {conf:.2f})"
-                )
-            else:
-                parts.append(f"  {terms[0]} (confidence {conf:.2f})")
+        parts.extend(_render_fk_context_lines(fk_rows))
 
     if ont_rels:
         parts.append("\nENTITY RELATIONSHIPS (use for cross-entity join and metric design):")

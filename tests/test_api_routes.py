@@ -1926,3 +1926,58 @@ class TestCustomerContextQuoteSafety:
         assert "CAST(:priority AS INT)" in sql
         bound = {p.name: p.value for p in params}
         assert bound["priority"] == "7"  # bound as string, CAST in SQL
+
+
+class TestFkContextLines:
+    """FK section of the metric-view planner context (_build_sl_context).
+    Rows come from execute_sql, so every value is a string."""
+
+    @staticmethod
+    def _fk(src_t, src_c, dst_t, dst_c, conf="0.9", is_composite="false", join_condition=None):
+        return {"src_table": src_t, "src_column": src_c, "dst_table": dst_t, "dst_column": dst_c,
+                "final_confidence": conf, "is_composite": is_composite, "join_condition": join_condition}
+
+    def test_two_fks_to_the_same_table_are_not_merged(self):
+        lines = api_server._render_fk_context_lines([
+            self._fk("orders", "ship_addr_id", "addresses", "id"),
+            self._fk("orders", "bill_addr_id", "addresses", "id"),
+        ])
+        assert lines == [
+            "  orders.ship_addr_id = addresses.id (confidence 0.90)",
+            "  orders.bill_addr_id = addresses.id (confidence 0.90)",
+        ]
+
+    def test_string_false_is_not_composite(self):
+        # fk-add writes is_composite = FALSE; execute_sql returns it as "false".
+        lines = api_server._render_fk_context_lines([self._fk("orders", "customer_id", "customers", "id")])
+        assert lines == ["  orders.customer_id = customers.id (confidence 0.90)"]
+        assert not any("COMPOSITE" in ln for ln in lines)
+
+    def test_composite_row_renders_every_key_column_from_join_condition(self):
+        lines = api_server._render_fk_context_lines([self._fk(
+            "c.s.txn", "c.s.txn.guid", "c.s.mst", "c.s.mst.guid", conf="0.807", is_composite="true",
+            join_condition="source.guid = mst.guid AND source.base_dt = mst.base_dt")])
+        assert lines == ["  COMPOSITE KEY (2 columns -- join on ALL of them): "
+                         "c.s.txn.guid = c.s.mst.guid AND c.s.txn.base_dt = c.s.mst.base_dt (confidence 0.81)"]
+
+    def test_member_column_row_of_a_composite_key_is_dropped(self):
+        lines = api_server._render_fk_context_lines([
+            self._fk("txn", "guid", "mst", "guid", is_composite="true", join_condition="guid AND base_dt"),
+            self._fk("txn", "base_dt", "mst", "base_dt", conf="0.649"),  # a join on the date alone
+            self._fk("txn", "country_cd", "mst", "country_cd"),          # unrelated FK: kept
+        ])
+        assert lines == [
+            "  COMPOSITE KEY (2 columns -- join on ALL of them): txn.guid = mst.guid AND txn.base_dt = mst.base_dt (confidence 0.90)",
+            "  txn.country_cd = mst.country_cd (confidence 0.90)",
+        ]
+
+    def test_unparseable_composite_condition_falls_back_to_the_anchor(self):
+        lines = api_server._render_fk_context_lines([self._fk(
+            "txn", "guid", "mst", "guid", is_composite="true", join_condition="source.guid = m.guid AND m.active = 1")])
+        assert lines == ["  txn.guid = mst.guid (confidence 0.90)"]
+
+    def test_build_sl_context_selects_join_condition(self):
+        import inspect as _inspect
+        src = _inspect.getsource(api_server._build_sl_context)
+        assert "is_composite, join_condition" in src
+        assert "_render_fk_context_lines(fk_rows)" in src
