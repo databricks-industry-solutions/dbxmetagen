@@ -883,28 +883,66 @@ class FKPredictor:
         logger.info("Value-overlap FK candidates: %d", len(emitted))
         return out
 
+    def _ontology_typed_column_pairs_sql(self) -> str:
+        """SQL for the ontology-typed (child_table, child_col, parent_table, parent_col) pairs.
+
+        A pair is typed only when it is structurally a reference to an entity's home:
+        the child column links to entity type T, and the parent table is a PRIMARY
+        table of T. The parent column must be that table's primary key or itself be
+        linked to T. Sibling columns (two columns in non-T tables that both reference
+        T, e.g. two Person references) are NOT typed pairs: neither side is T's home,
+        so they must not earn relaxed containment.
+
+        Same catalog.schema only unless ontology_cross_block. SUBSTRING_INDEX avoids
+        the regex escaping that SPLIT on '.' needs inside Python strings.
+        """
+        cp = self.config.fq(self.config.column_properties_table)
+        ent = self.config.fq(self.config.ontology_entities_table)
+        block_filter = ""
+        if not self.config.ontology_cross_block:
+            block_filter = (
+                "AND SUBSTRING_INDEX(l.table_name, '.', 2) = SUBSTRING_INDEX(p.table_name, '.', 2)"
+            )
+        return f"""
+        WITH linked AS (
+            SELECT table_name, column_name, linked_entity_type
+            FROM {cp}
+            WHERE linked_entity_type IS NOT NULL
+        ),
+        primary_tables AS (
+            SELECT DISTINCT entity_type, table_name FROM (
+                SELECT entity_type, EXPLODE(source_tables) AS table_name
+                FROM {ent}
+                WHERE entity_role = 'primary'
+            ) _pt
+        ),
+        parent_cols AS (
+            SELECT pt.entity_type, pt.table_name, c.column_name
+            FROM primary_tables pt
+            JOIN {cp} c ON c.table_name = pt.table_name
+            WHERE c.property_role = 'primary_key'
+               OR c.linked_entity_type = pt.entity_type
+        )
+        SELECT DISTINCT l.table_name AS ta, l.column_name AS ca,
+                        p.table_name AS tb, p.column_name AS cb
+        FROM linked l
+        JOIN parent_cols p ON l.linked_entity_type = p.entity_type
+        WHERE l.table_name != p.table_name
+          {block_filter}
+        """
+
     def _ontology_typed_column_pairs(self) -> set:
-        """Set of (ta, ca, tb, cb) column pairs whose BOTH columns resolve to the same
-        ontology entity/property type -- used to RELAX the containment bar (ontology as a
-        strong corroborating signal, never a gate). Best-effort; empty on any failure."""
-        pairs: set = set()
+        """Set of (child_table, child_col, parent_table, parent_col) pairs that are
+        structurally typed by the ontology (see _ontology_typed_column_pairs_sql) --
+        used to RELAX the containment bar (ontology as a corroborating signal, never
+        a gate). Built in SQL. Best-effort; empty on any failure (e.g. no ontology
+        tables yet)."""
         try:
-            cp = self.config.fq(self.config.column_properties_table)
-            rows = self.spark.sql(
-                f"SELECT table_name, column_name, linked_entity_type FROM {cp} "
-                f"WHERE linked_entity_type IS NOT NULL"
-            ).collect()
-            by_type: dict = {}
-            for r in rows:
-                by_type.setdefault(r.linked_entity_type, []).append((r.table_name, r.column_name))
-            for _t, members in by_type.items():
-                for (ta, ca) in members:
-                    for (tb, cb) in members:
-                        if ta != tb:
-                            pairs.add((ta, ca, tb, cb))
-        except Exception:
-            pass
-        return pairs
+            rows = self.spark.sql(self._ontology_typed_column_pairs_sql()).collect()
+            return {(r.ta, r.ca, r.tb, r.cb) for r in rows}
+        except Exception as e:
+            logger.info("Ontology-typed column pairs unavailable, none used: %s", e)
+            return set()
 
     # ------------------------------------------------------------------
     # Step 1b: Ontology-driven FK candidates
