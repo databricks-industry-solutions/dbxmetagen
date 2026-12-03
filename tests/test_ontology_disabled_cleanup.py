@@ -5,7 +5,8 @@ from unittest.mock import MagicMock, patch
 from dbxmetagen.ontology import cleanup_disabled_ontology
 
 
-def _spark(existing=("ontology_entities", "ontology_column_properties", "graph_edges")):
+def _spark(existing=("ontology_entities", "ontology_column_properties", "ontology_relationships",
+                     "graph_edges", "metadata_documents")):
     spark = MagicMock()
     spark.catalog.tableExists.side_effect = lambda fq: fq.split(".")[-1] in existing
     spark.sql.return_value.collect.return_value = [MagicMock(c=3)]
@@ -30,6 +31,9 @@ def test_scoped_run_deletes_scoped_rows_keeps_locks_and_skips_edge_sweep(merge):
     assert "table_name IN ('c.src.orders')" in cp_del[0] and "table_name LIKE 'c.src2.%'" in cp_del[0]
     merge.assert_not_called()
     assert out["ontology_edges_swept"] is False and out["edge_sweep_skipped_reason"]
+    assert not [q for q in sqls if q.startswith("DELETE FROM c.s.ontology_relationships")]
+    doc_del = [q for q in sqls if q.startswith("DELETE FROM c.s.metadata_documents")]
+    assert len(doc_del) == 1 and "doc_type = 'entity'" in doc_del[0] and "NOT IN" in doc_del[0]
 
 
 @patch("dbxmetagen.knowledge_graph.merge_edges")
@@ -42,6 +46,8 @@ def test_whole_schema_run_sweeps_ontology_edges(merge):
     cp_del = [q for q in _sqls(spark) if q.startswith("DELETE FROM c.s.ontology_column_properties")]
     assert cp_del == ["DELETE FROM c.s.ontology_column_properties WHERE COALESCE(auto_discovered, TRUE) = TRUE"]
     assert out["ontology_edges_swept"] is True
+    rel_del = [q for q in _sqls(spark) if q.startswith("DELETE FROM c.s.ontology_relationships")]
+    assert len(rel_del) == 1 and "'bundle'" in rel_del[0]
 
 
 @patch("dbxmetagen.knowledge_graph.merge_edges")

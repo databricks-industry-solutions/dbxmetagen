@@ -7106,9 +7106,12 @@ def cleanup_disabled_ontology(
 
     * Auto-discovered entities (and their orphan ``entity::*`` nodes) on the run's tables.
     * Auto-discovered column properties on the same tables.
-    * Ontology edges, but ONLY for a whole-schema run (empty ``table_names``): the edge
-      sweep is scoped by source_system, not by table, so a subset run would delete edges
-      that other tables still own. Subset runs skip it and say so.
+    * Ontology edges and auto-generated ``ontology_relationships`` rows, but ONLY for a
+      whole-schema run (empty ``table_names``): neither is table-scoped, so a subset run
+      would delete rows that other tables still own. Subset runs skip both and say so.
+    * ``entity`` docs in ``metadata_documents`` whose entity no longer exists. The vector
+      index's own sweep never clears these once the entity table is empty (it only sweeps a
+      doc type whose source has rows), so the cleanup removes them here.
 
     Ontology-derived FK predictions are retracted by the FK task's own sweep. Missing
     tables (a schema that never ran the ontology) are a no-op.
@@ -7118,6 +7121,7 @@ def cleanup_disabled_ontology(
     cfg = OntologyConfig(catalog_name=catalog_name, schema_name=schema_name, ontology_bundle="none",
                          table_names=table_names)
     result: Dict[str, Any] = {"entities_deleted": 0, "column_properties_deleted": 0,
+                              "relationships_deleted": 0, "entity_docs_deleted": 0,
                               "ontology_edges_swept": False, "edge_sweep_skipped_reason": ""}
 
     def _exists(fq: str) -> bool:
@@ -7126,11 +7130,26 @@ def cleanup_disabled_ontology(
         except Exception:
             return False
 
-    if _exists(cfg.fully_qualified_entities):
-        purger = OntologyBuilder.__new__(OntologyBuilder)
-        purger.spark = spark
-        purger.config = cfg
+    purger = OntologyBuilder.__new__(OntologyBuilder)
+    purger.spark = spark
+    purger.config = cfg
+    has_entities = _exists(cfg.fully_qualified_entities)
+    if has_entities:
         result["entities_deleted"] = purger._purge_entities_for_rebuild(table_names)
+
+    docs_table = f"{catalog_name}.{schema_name}.metadata_documents"
+    if has_entities and _exists(docs_table):
+        where = (
+            f"doc_type = 'entity' AND node_id NOT IN "
+            f"(SELECT entity_id FROM {cfg.fully_qualified_entities} WHERE entity_id IS NOT NULL)"
+        )
+        try:
+            result["entity_docs_deleted"] = spark.sql(
+                f"SELECT COUNT(*) AS c FROM {docs_table} WHERE {where}"
+            ).collect()[0].c
+            spark.sql(f"DELETE FROM {docs_table} WHERE {where}")
+        except Exception as e:
+            logger.warning("Could not delete stale entity documents: %s", e)
 
     cp_table = cfg.fully_qualified_column_properties
     if _exists(cp_table):
@@ -7149,14 +7168,17 @@ def cleanup_disabled_ontology(
     edges_table = f"{catalog_name}.{schema_name}.graph_edges"
     if table_names:
         result["edge_sweep_skipped_reason"] = (
-            "table-scoped run: the ontology edge sweep is schema-wide, so it only runs when "
-            "table_names is empty (whole output schema switched to none)"
+            "table-scoped run: the ontology edge and relationship sweeps are schema-wide, so "
+            "they only run when table_names is empty (whole output schema switched to none)"
         )
         logger.warning("Ontology edge sweep skipped: %s", result["edge_sweep_skipped_reason"])
-    elif _exists(edges_table):
-        ddl = ", ".join(f"{n.strip('`')} {t}" for n, t in EDGE_SCHEMA)
-        merge_edges(spark, edges_table, spark.createDataFrame([], ddl), "ontology", sweep_stale=True)
-        result["ontology_edges_swept"] = True
+    else:
+        if _exists(cfg.fully_qualified_relationships):
+            result["relationships_deleted"] = purger._purge_stale_relationships()
+        if _exists(edges_table):
+            ddl = ", ".join(f"{n.strip('`')} {t}" for n, t in EDGE_SCHEMA)
+            merge_edges(spark, edges_table, spark.createDataFrame([], ddl), "ontology", sweep_stale=True)
+            result["ontology_edges_swept"] = True
 
     logger.warning("Ontology disabled cleanup (scope=%s): %s", table_names or "all", result)
     return result
