@@ -1403,6 +1403,29 @@ def claim_table(table_name: str, config: MetadataConfig, max_retries: int = 3) -
     return False
 
 
+def _sql_str(value) -> str:
+    """Escape a value for a single-quoted SQL literal."""
+    return "" if value is None else str(value).replace("'", "''")
+
+
+def _control_row_owner_predicate(table_name: str, config: MetadataConfig) -> str:
+    """WHERE clause selecting this task's control row for a table.
+
+    With a task_id (concurrent tasks), only a row this task claimed (or one left
+    unclaimed) matches. Without one, claim_table never writes a claim, so the row
+    is matched by table + mode alone.
+    """
+    mode = config.mode or "comment"
+    pred = (
+        f"table_name = '{_sql_str(table_name)}' "
+        f"AND (_mode = '{_sql_str(mode)}' OR _mode IS NULL)"
+    )
+    task_id = getattr(config, "task_id", None)
+    if task_id:
+        pred += f" AND (_claimed_by = '{_sql_str(task_id)}' OR _claimed_by IS NULL)"
+    return pred
+
+
 def mark_table_completed(table_name: str, config: MetadataConfig) -> None:
     """
     Mark a table as completed in the control table.
@@ -1416,25 +1439,26 @@ def mark_table_completed(table_name: str, config: MetadataConfig) -> None:
     control_table = (
         f"{config.catalog_name}.{config.schema_name}.{formatted_control_table}"
     )
-    mode = config.mode or "comment"
 
-    # UPDATE: Transition a table's control row to 'completed' and release the
-    # claim (_claimed_by = NULL). Scoped to this run_id to avoid accidentally
-    # completing a row from a different concurrent run.
-    # WHY: Marks the table as done so other pipeline stages (KB build, analytics)
-    # know generation finished. Releasing the claim allows timeout-based recovery
-    # to skip this table rather than re-claiming it.
-    # TRADEOFFS: The run_id filter means if a task dies and is retried with a new
-    # run_id, the old row stays in_progress until timeout. This is intentional --
-    # the timeout-based recovery in claim_table handles this case.
+    # UPDATE: Transition a table's control row to 'completed', soft-delete it
+    # (_deleted_at), release the claim, and stamp the current _run_id.
+    # WHY: This is the single completion write per table (log_metadata_generation
+    # used to issue a second, overlapping UPDATE via mark_as_deleted). Rows are
+    # matched by ownership, not _run_id: a table re-queued from an earlier run
+    # (include_previously_failed_tables / abandoned claims) still carries that
+    # run's _run_id, so a _run_id filter silently matched nothing. Stamping the
+    # current _run_id lets run-scoped cleanup find the row afterwards.
+    # TRADEOFFS: With a task_id, only the claim owner (or an unclaimed row) is
+    # updated, so a task whose claim timed out and was taken over cannot
+    # overwrite the new owner's state.
     update_query = f"""
     UPDATE {control_table}
     SET _status = 'completed',
         _claimed_by = NULL,
-        _updated_at = current_timestamp()
-    WHERE table_name = '{table_name}'
-      AND _run_id = '{config.run_id}'
-      AND (_mode = '{mode}' OR _mode IS NULL)
+        _deleted_at = current_timestamp(),
+        _updated_at = current_timestamp(),
+        _run_id = '{_sql_str(config.run_id)}'
+    WHERE {_control_row_owner_predicate(table_name, config)}
     """
     spark.sql(update_query)
     logger.info(f"Marked table {table_name} as completed")
@@ -1456,7 +1480,6 @@ def mark_table_failed(
     control_table = (
         f"{config.catalog_name}.{config.schema_name}.{formatted_control_table}"
     )
-    mode = config.mode or "comment"
 
     # Escape single quotes in error message to prevent SQL injection
     safe_error = error_message.replace("'", "''") if error_message else None
@@ -1465,7 +1488,9 @@ def mark_table_failed(
     # UPDATE: Transition a table's control row to 'failed' and optionally record
     # the error message. Does NOT release the claim -- the table remains claimed
     # so it won't be re-processed in this run. A subsequent run with a new run_id
-    # (or timeout expiry) will allow re-claiming.
+    # (or timeout expiry) will allow re-claiming. Matched by ownership rather than
+    # _run_id (see mark_table_completed): a re-queued row from an earlier run
+    # would otherwise never be marked failed and stay 'in_progress'.
     # WHY: Failed tables need to be distinguishable from completed and in-progress
     # ones so the pipeline can report accurate success/failure counts.
     # TRADEOFFS: Keeping the claim on failure prevents immediate retry within the
@@ -1474,10 +1499,9 @@ def mark_table_failed(
     update_query = f"""
     UPDATE {control_table}
     SET _status = 'failed',
-        _updated_at = current_timestamp(){error_clause}
-    WHERE table_name = '{table_name}'
-      AND _run_id = '{config.run_id}'
-      AND (_mode = '{mode}' OR _mode IS NULL)
+        _updated_at = current_timestamp(),
+        _run_id = '{_sql_str(config.run_id)}'{error_clause}
+    WHERE {_control_row_owner_predicate(table_name, config)}
     """
     spark.sql(update_query)
     logger.warning(
@@ -1548,14 +1572,14 @@ def output_df_pandas_to_tsv(df, output_file):
 
 def _export_table_to_tsv(df, config):
     """
-    Reads a table from Databricks, writes it as a TSV file to a volume, and drops the original table.
+    Appends one table's metadata rows to the run's review TSV in a volume.
 
     Args:
         df: Spark DataFrame to export.
         config: Configuration object containing catalog_name, schema_name, mode, current_user, volume_name, etc.
 
     Returns:
-        str: Table name if operation was successful, False otherwise.
+        str: Output file path if the operation was successful, False otherwise.
     """
     try:
         required_attrs = ["catalog_name", "schema_name", "mode", "volume_name"]
@@ -1576,8 +1600,6 @@ def _export_table_to_tsv(df, config):
 
         filename = f"review_metadata_{config.mode}_{config.log_timestamp}.tsv"
         local_path = f"/local_disk0/tmp/{filename}"
-        # Use unique temp table name for concurrent job safety
-        table_name = config.get_temp_metadata_log_table_name()
         volume_path = (
             f"/Volumes/{config.catalog_name}/{config.schema_name}/{config.volume_name}"
         )
@@ -1594,29 +1616,12 @@ def _export_table_to_tsv(df, config):
             print(f"Error creating output directory '{folder_path}': {str(e)}")
             return False
 
-        try:
-            row_count = df.count()
-        except Exception as e:
-            print(f"Error counting rows in DataFrame: {str(e)}")
-            return False
-        if row_count == 0:
-            print("Warning: Table is empty")
-
         print(f"Writing to TSV file: {output_file}")
 
-        # APPEND: Write the metadata export DataFrame to a temp Delta table before
-        # converting to TSV and uploading to a volume. The temp table acts as a
-        # staging area so the TSV export can read via Spark SQL.
-        # WHY: Direct DataFrame-to-TSV requires pandas, which can OOM on large
-        # tables. Staging through Delta lets us use Spark's distributed write.
-        # TRADEOFFS: Creates a transient Delta table that must be cleaned up.
-        # A direct .toPandas().to_csv() would be simpler for small datasets.
-        try:
-            df.write.mode("append").saveAsTable(table_name)
-        except Exception as e:
-            print(f"Error writing Spark DataFrame to table '{table_name}': {str(e)}")
-            return False
-
+        # No staging table: the TSV is built from this DataFrame directly (one
+        # table's metadata rows, small). A temp Delta table used to be appended
+        # here but was never read -- only dropped in main.cleanup_resources, which
+        # still drops it to clean up after older versions.
         try:
             # Write to local temp file first
             output_df_pandas_to_tsv(df, local_path)
@@ -1650,7 +1655,7 @@ def _export_table_to_tsv(df, config):
             return False
 
         print("Export completed successfully...")
-        return table_name
+        return output_file
 
     except ValueError as ve:
         print(f"ValueError: {str(ve)}")
@@ -1801,15 +1806,15 @@ def log_metadata_generation(
     # APPEND: Write the unified metadata generation results (comments, PI, domain)
     # to metadata_generation_log with mergeSchema=true. The DataFrame may contain
     # multiple rows per table (one per column chunk, DDL statement, etc.). After
-    # logging, marks the table as completed in the control table via mark_as_deleted.
     # WHY: This is the primary output of the metadata generation pipeline. The KB
     # builder, ontology discoverer, and FK predictor all read from this log table.
     # TRADEOFFS: Same as write_to_log_table -- append-only with latest-per-table
     # reads. mergeSchema handles column additions between versions.
+    # The control-table completion write happens once, in
+    # generate_and_persist_metadata (mark_table_completed), after this returns.
     df.write.mode("append").option("mergeSchema", "true").saveAsTable(
         f"{config.catalog_name}.{config.schema_name}.metadata_generation_log"
     )
-    mark_as_deleted(table_name, config)
 
 
 def set_protected_classification(df: DataFrame, config: MetadataConfig) -> DataFrame:
@@ -2080,8 +2085,6 @@ def create_and_persist_ddl(
                 table_df_ordered = table_df.select(*expected_columns)
                 column_df_ordered = column_df.select(*expected_columns)
 
-                table_count = table_df_ordered.count()
-                column_count = column_df_ordered.count()
                 unioned_df = table_df_ordered.union(column_df_ordered)
             elif table_df is not None:
                 unioned_df = table_df
@@ -3449,7 +3452,8 @@ def get_protected_classification_for_table(table_classification: str) -> str:
 
 def summarize_table_content(table_df, config, table_name):
     """Create a new completion class for this."""
-    if table_df.count() > 1:
+    n_rows = table_df.count()
+    if n_rows > 1:
         summarizer = TableCommentSummarizer(config, table_df)
         summary = summarizer.summarize_comments(table_name)
 
@@ -3460,7 +3464,7 @@ def summarize_table_content(table_df, config, table_name):
 
         summary_df = table_df.limit(1).withColumn("column_content", lit(summary))
         return summary_df
-    if table_df.count() == 1:
+    if n_rows == 1:
         return table_df
     raise ValueError("No table rows found during summarization...")
 

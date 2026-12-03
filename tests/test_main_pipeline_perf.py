@@ -605,3 +605,78 @@ class TestPromptAcceptsPandas:
         sdf = MagicMock()
         _as_pandas(sdf)
         sdf.toPandas.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Control table: one completion write, matched by ownership not _run_id
+# ---------------------------------------------------------------------------
+
+
+class TestControlTableWrites(_ProcessingStubs):
+    def _sql_for(self, fn, *args, **cfg_kw):
+        pm = self.pm
+        cfg = _cfg(run_id="run-new", control_table="ctrl_{}", **cfg_kw)
+        spark = MagicMock()
+        with patch.object(pm, "SparkSession") as SS, \
+             patch.object(pm, "get_current_user", return_value="u@example.com"), \
+             patch.object(pm, "sanitize_user_identifier", return_value="u"):
+            SS.builder.getOrCreate.return_value = spark
+            fn("cat.sch.t", cfg, *args)
+        return " ".join(spark.sql.call_args[0][0].split())
+
+    def test_completed_matches_rows_from_earlier_runs(self):
+        sql = self._sql_for(self.pm.mark_table_completed)
+        assert "_run_id = 'run-new'" in sql.split("WHERE")[0]  # stamped in SET
+        assert "_run_id" not in sql.split("WHERE")[1]          # not a filter
+        assert "_deleted_at = current_timestamp()" in sql
+        assert "_status = 'completed'" in sql
+        assert "table_name = 'cat.sch.t'" in sql
+
+    def test_completed_with_task_id_scoped_to_claim_owner(self):
+        sql = self._sql_for(self.pm.mark_table_completed, task_id="task-1")
+        assert "(_claimed_by = 'task-1' OR _claimed_by IS NULL)" in sql
+
+    def test_completed_without_task_id_has_no_claim_filter(self):
+        sql = self._sql_for(self.pm.mark_table_completed, task_id=None)
+        assert "_claimed_by =" not in sql.split("WHERE")[1]
+
+    def test_failed_matches_rows_from_earlier_runs_and_keeps_claim(self):
+        sql = self._sql_for(self.pm.mark_table_failed, "boom 'quoted'", task_id="task-1")
+        where = sql.split("WHERE")[1]
+        assert "_run_id" not in where
+        assert "_status = 'failed'" in sql
+        assert "_claimed_by = NULL" not in sql   # claim is kept on failure
+        assert "boom ''quoted''" in sql
+
+    def test_log_metadata_generation_does_not_touch_control_table(self):
+        pm = self.pm
+        df = MagicMock()
+        df.withColumn.return_value = df
+        with patch.object(pm, "run_log_table_ddl"), \
+             patch.object(pm, "mark_as_deleted") as mad:
+            pm.log_metadata_generation(df, _cfg(), "cat.sch.t", "/Volumes/x")
+        mad.assert_not_called()
+        df.write.mode.return_value.option.return_value.saveAsTable.assert_called_once()
+
+
+class TestNoRedundantMaterializations(_ProcessingStubs):
+    def test_summarize_counts_once(self):
+        pm = self.pm
+        table_df = MagicMock()
+        table_df.count.return_value = 1
+        assert pm.summarize_table_content(table_df, _cfg(), "cat.sch.t") is table_df
+        assert table_df.count.call_count == 1
+
+    def test_tsv_export_writes_no_staging_table(self, tmp_path):
+        pm = self.pm
+        df = MagicMock()
+        cfg = _cfg(volume_name="vol", log_timestamp="20260101000000")
+        with patch.object(pm, "create_folder_if_not_exists"), \
+             patch.object(pm, "get_current_user", return_value="u@example.com"), \
+             patch.object(pm, "sanitize_user_identifier", return_value="u"), \
+             patch.object(pm, "output_df_pandas_to_tsv"), \
+             patch("builtins.open", MagicMock()), \
+             patch.dict(sys.modules, {"databricks.sdk": MagicMock()}):
+            pm._export_table_to_tsv(df, cfg)
+        df.write.mode.assert_not_called()
+        df.count.assert_not_called()
