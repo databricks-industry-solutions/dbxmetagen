@@ -490,6 +490,19 @@ def _cap_string_columns(df: DataFrame, char_cap: int) -> DataFrame:
     return df.select(*exprs)
 
 
+def _collect_object_pdf(df: DataFrame, columns: List[str]) -> pd.DataFrame:
+    """Collect rows into an object-dtype pandas frame, preserving Python values.
+
+    ``toPandas()`` turns an integer column containing any null into float64, so a
+    whole-table pool would render ids as ``123.0`` (and lose precision above
+    2**53) even for chunks whose chosen rows have no nulls. Collecting Rows keeps
+    ints exact; values then format the same as the old per-chunk ``toPandas()``
+    of null-free rows.
+    """
+    rows = df.collect()
+    return pd.DataFrame([tuple(r) for r in rows], columns=columns, dtype=object)
+
+
 def sample_table_pdf(
     df: DataFrame, nrows: int, config: MetadataConfig,
 ) -> pd.DataFrame:
@@ -513,18 +526,20 @@ def sample_table_pdf(
         df = _cap_string_columns(df, 4 * word_limit * 10)
 
     if getattr(config, "federation_mode", False) or nrows < sample_size:
-        return df.limit(sample_size).toPandas()
+        return _collect_object_pdf(df.limit(sample_size), columns)
 
     pool_rows = _sample_pool_rows(sample_size, len(columns))
     fraction = determine_sampling_ratio(nrows, sample_size * 100)
-    pool = df.sample(withReplacement=False, fraction=fraction).limit(pool_rows).toPandas()
+    pool = _collect_object_pdf(
+        df.sample(withReplacement=False, fraction=fraction).limit(pool_rows), columns
+    )
     if len(pool) < sample_size:
         # Random sample came back short (small table / unlucky draw): mirror the
         # old fallback of taking the first rows.
         logger.warning(
             "Sample pool has %d rows (< %d); using first rows instead", len(pool), sample_size,
         )
-        return df.limit(sample_size).toPandas()
+        return _collect_object_pdf(df.limit(sample_size), columns)
     return pool
 
 

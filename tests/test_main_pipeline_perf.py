@@ -465,8 +465,12 @@ class TestSamplePool(_ProcessingStubs):
         df.columns = columns
         df.dtypes = [(c, "string") for c in columns]
         df.select.return_value = df
-        df.sample.return_value.limit.return_value.toPandas.return_value = pool_pdf
-        df.limit.return_value.toPandas.return_value = pool_pdf.head(3)
+        df.sample.return_value.limit.return_value.collect.return_value = [
+            tuple(r) for r in pool_pdf.itertuples(index=False)
+        ]
+        df.limit.return_value.collect.return_value = [
+            tuple(r) for r in pool_pdf.head(3).itertuples(index=False)
+        ]
         return df
 
     def test_one_collect_for_whole_table(self):
@@ -479,7 +483,7 @@ class TestSamplePool(_ProcessingStubs):
         with patch.object(pm, "determine_sampling_ratio", return_value=0.01):
             out = pm.sample_table_pdf(df, 1_000_000, cfg)
         assert df.sample.call_count == 1
-        assert df.sample.return_value.limit.return_value.toPandas.call_count == 1
+        assert df.sample.return_value.limit.return_value.collect.call_count == 1
         assert list(out.columns) == list("abcdef")
 
     def test_federation_uses_limit_not_sample(self):
@@ -771,3 +775,16 @@ class TestRunLevelFlush(_ProcessingStubs):
                 pm.generate_and_persist_metadata(cfg)
         flush.assert_called_once_with(cfg)
         assert cfg.log_timestamp
+
+
+class TestPoolPreservesValues(_ProcessingStubs):
+    def test_nullable_int_column_stays_exact_int(self):
+        pm = self.pm
+        big = 2**60 + 7
+        df = MagicMock()
+        df.collect.return_value = [(big, "a"), (None, "b"), (3, None)]
+        pdf = pm._collect_object_pdf(df, ["id", "s"])
+        picked = pm.select_chunk_rows(pdf, ["id", "s"], 1)
+        assert picked["id"][0] == big and type(picked["id"][0]) is int
+        assert str(picked["id"][0]) == str(big)  # no "1.15e18" / ".0" rendering
+        assert pdf["id"][1] is None
