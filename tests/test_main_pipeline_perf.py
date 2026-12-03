@@ -312,3 +312,138 @@ class TestGeneratorReusedAcrossChunks(_ProcessingStubs):
         assert len(out) == 3
         assert MGF.create_generator.call_count == 1
         assert generator.get_responses.call_count == 3
+
+
+# ---------------------------------------------------------------------------
+# Table-level metadata fetched once per table (TableContext)
+# ---------------------------------------------------------------------------
+
+
+class _FakeDF:
+    """Chainable stand-in for a Spark DataFrame returned by spark.sql()."""
+
+    def __init__(self, rows=None):
+        self._rows = rows or []
+
+    def collect(self):
+        return list(self._rows)
+
+    def toPandas(self):
+        import pandas as pd
+
+        return pd.DataFrame(columns=["info_name", "info_value"])
+
+    def __getattr__(self, name):  # filter/select/groupBy/agg/... return self
+        return lambda *a, **k: self
+
+    def __getitem__(self, key):
+        return MagicMock()
+
+
+class TestTableContextMemo:
+    def _prompt_cls(self):
+        from dbxmetagen.prompts import Prompt
+
+        class _P(Prompt):
+            def convert_to_comment_input(self):
+                return {"table_name": self.full_table_name,
+                        "column_contents": {"columns": list(self.df.columns)}}
+
+            def create_prompt_template(self):
+                return {}
+
+        return _P
+
+    def _config(self):
+        return types.SimpleNamespace(
+            mode="comment", add_metadata=True, include_lineage=False,
+            include_profiling_context=True, include_constraint_context=True,
+            include_datatype_from_metadata=True,
+            include_possible_data_fields_in_metadata=True,
+            include_existing_table_comment=True, catalog_name="out",
+            schema_name="res", pi_classification_tag_name="data_classification",
+            pi_subclassification_tag_name="data_subclassification",
+            use_kb_comments=True,
+        )
+
+    def _run(self, share_context):
+        from dbxmetagen import prompts
+
+        spark = MagicMock()
+        spark.sql.side_effect = lambda q: _FakeDF()
+        P = self._prompt_cls()
+        cfg = self._config()
+        ctx = prompts.TableContext() if share_context else None
+        with patch.object(prompts, "SparkSession") as SS:
+            SS.builder.getOrCreate.return_value = spark
+            for cols in (["a", "b"], ["c", "d"], ["e", "f"]):
+                p = P(cfg, types.SimpleNamespace(columns=cols), "cat.sch.t",
+                      table_context=ctx)
+                p.enrich_from_knowledge_base()
+                p.enrich_from_ontology()
+        return [c.args[0] for c in spark.sql.call_args_list]
+
+    @staticmethod
+    def _count(queries, needle):
+        return sum(needle in q for q in queries)
+
+    @pytest.mark.parametrize("needle", [
+        "information_schema.column_tags",
+        "information_schema.table_tags",
+        "information_schema.table_constraints",
+        "information_schema.tables",
+        "information_schema.columns",
+        "table_knowledge_base",
+        "column_knowledge_base",
+        "ontology_entities",
+        "column_profiling_stats",
+        "extended_table_metadata",
+    ])
+    def test_table_level_queries_run_once_for_three_chunks(self, needle):
+        queries = self._run(share_context=True)
+        assert self._count(queries, needle) == 1, needle
+
+    def test_without_shared_context_behaviour_matches_old_per_chunk(self):
+        queries = self._run(share_context=False)
+        assert self._count(queries, "information_schema.table_tags") == 3
+
+    def test_describe_extended_still_per_column(self):
+        queries = self._run(share_context=True)
+        assert self._count(queries, "DESCRIBE EXTENDED") == 6
+
+    def test_info_schema_columns_sliced_per_chunk(self):
+        from dbxmetagen import prompts
+
+        rows = [{"column_name": c, "data_type": "string", "comment": None}
+                for c in ("a", "b", "c")]
+        spark = MagicMock()
+        spark.sql.side_effect = lambda q: _FakeDF(rows if "information_schema.columns" in q else [])
+        P = self._prompt_cls()
+        cfg = self._config()
+        ctx = prompts.TableContext()
+        with patch.object(prompts, "SparkSession") as SS:
+            SS.builder.getOrCreate.return_value = spark
+            p1 = P(cfg, types.SimpleNamespace(columns=["a", "b"]), "cat.sch.t", table_context=ctx)
+            p2 = P(cfg, types.SimpleNamespace(columns=["c"]), "cat.sch.t", table_context=ctx)
+        assert set(p1.prompt_content["column_contents"]["column_metadata"]) == {"a", "b"}
+        assert set(p2.prompt_content["column_contents"]["column_metadata"]) == {"c"}
+
+
+class TestDfToJson:
+    def test_empty_returns_legacy_empty_value_without_isempty(self):
+        from dbxmetagen.prompts import Prompt
+
+        df = MagicMock()
+        df.select.return_value.collect.return_value = []
+        assert Prompt.df_to_json(df) == {}
+        df.isEmpty.assert_not_called()
+
+    def test_rows_joined_as_json_array(self):
+        from dbxmetagen.prompts import Prompt
+
+        df = MagicMock()
+        df.select.return_value.collect.return_value = [
+            types.SimpleNamespace(json_data='{"a":1}'),
+            types.SimpleNamespace(json_data='{"a":2}'),
+        ]
+        assert Prompt.df_to_json(df) == '[{"a":1},{"a":2}]'

@@ -52,6 +52,26 @@ _DETAILED_NODATA_RETAIL_EXAMPLE = """{"table": "Daily retail transaction records
 _DETAILED_NODATA_HEALTHCARE_EXAMPLE = """{"table": "Clinical laboratory test results for patients, combining patient identifiers with test metadata, numeric results, reference ranges, and ordering physician information. Located in healthcare.clinical schema indicating protected health information requiring appropriate access controls. The table structure supports multiple test types per patient over time, with reference ranges for result interpretation. Grain is one row per individual lab test result, with a many-to-one relationship to patients and ordering physicians.", "columns": ["patient_mrn", "test_date", "test_code", "result_value", "ref_range_low", "ref_range_high", "abnormal_flag", "ordering_physician"], "column_contents": ["Medical Record Number serving as the patient identifier. Consistent 14-character format with high cardinality and no nulls, indicating strong data quality. Format suggests year-based record numbering useful for cohort vintage identification. As a patient identifier this is protected health information and should be handled with row-level security or column masking.", "Date when the laboratory test was performed. Fully populated with a distinct count suggesting approximately daily testing activity over roughly a year. Consistent length indicates standard date format. Patterns show clustering of tests on same dates, typical for batch processing of lab orders. Primary temporal dimension for trend analysis.", "Standardized laboratory test code identifier for common clinical tests including glucose, hemoglobin A1C, and cholesterol measurements. Moderate number of distinct test types with variable length accommodating different coding standards. No nulls indicates required field. Primary grouping dimension for test-type analytics and reference range lookups.", "Numeric test result stored as string to accommodate diverse result formats across test types including qualitative results. High cardinality appropriate for continuous measurements. Contains a very small number of nulls which likely represent pending, cancelled, or failed tests. Variable length suggests accommodation of text qualifiers or complex results. Consumers should cast to numeric types with null handling for quantitative analysis.", "Lower bound of the normal reference range for test interpretation. A small fraction of nulls correlate with tests lacking established reference ranges. Moderate distinct count indicates ranges vary by test type and possibly demographics. Paired with upper bound for automated normal/abnormal classification.", "Upper bound of the normal reference range. Mirrors the null pattern of the lower bound, confirming paired values. Consistent formatting with lower bound. Quality checks should verify upper bound is always greater than or equal to lower bound.", "Result interpretation flag indicating whether values fall outside normal parameters. Single-character format with metadata indicating 4 distinct values (likely High, Low, Normal, Critical). Max length of 2 suggests occasional two-character codes. Zero nulls indicates required derived field for clinical decision support.", "Name of the physician who ordered the laboratory test. Very few nulls suggesting some tests may be ordered by non-physician providers or automated protocols. Relatively low cardinality given patient volume indicates a small practice or specialized facility. Consider joining to a physician dimension for NPI-based analytics rather than relying on string matching."]}"""
 
 
+class TableContext:
+    """Per-table memo for metadata that is the same for every column chunk.
+
+    A table is prompted in chunks of ``columns_per_call`` columns. Tags,
+    constraints, the table comment, information_schema column rows, KB rows,
+    ontology/profiling/constraint context are all table-level, yet were
+    re-queried for every chunk. One instance is shared by all chunk prompts of a
+    table; each value is fetched on first use. Cached values (Spark Rows, tag
+    dicts, JSON strings) are shared across chunks and must be treated as read-only.
+    """
+
+    def __init__(self):
+        self._values: Dict[str, Any] = {}
+
+    def get(self, key: str, fetch):
+        if key not in self._values:
+            self._values[key] = fetch()
+        return self._values[key]
+
+
 def _format_lineage_section(lineage: dict) -> str:
     """Format a lineage dict as labeled text for LLM prompts."""
     parts = []
@@ -69,7 +89,10 @@ class Prompt(ABC):
         ABC: Abstract base class for prompts.
     """
 
-    def __init__(self, config: Any, df: DataFrame, full_table_name: str):
+    def __init__(
+        self, config: Any, df: DataFrame, full_table_name: str,
+        table_context: "TableContext" = None,
+    ):
         """
         Initialize the Prompt class.
 
@@ -77,11 +100,14 @@ class Prompt(ABC):
             config (Any): Configuration object.
             df (DataFrame): Spark DataFrame.
             full_table_name (str): Full table name in the format 'catalog.schema.table'.
+            table_context: Shared per-table memo. Pass the same instance for every
+                chunk of a table so table-level lookups run once per table.
         """
         self.spark = SparkSession.builder.getOrCreate()
         self.config = config
         self.df = df
         self.full_table_name = full_table_name
+        self.table_context = table_context if table_context is not None else TableContext()
         self.prompt_content = self.convert_to_comment_input()
         if self.config.add_metadata:
             self.add_metadata_to_comment_input()
@@ -113,27 +139,35 @@ class Prompt(ABC):
         if not catalog or not schema:
             return
         fqtn = self.full_table_name
-        try:
-            stats_rows = self.spark.sql(
-                f"SELECT column_name, distinct_count, null_rate, min_value, max_value "
-                f"FROM {catalog}.{schema}.column_profiling_stats "
-                f"WHERE table_name = '{fqtn}'"
-            ).collect()
-        except Exception as e:
-            logger.debug("Optional profiling enrichment skipped (%s): %s", fqtn, e)
-            return
+
+        def _stats():
+            try:
+                return self.spark.sql(
+                    f"SELECT column_name, distinct_count, null_rate, min_value, max_value "
+                    f"FROM {catalog}.{schema}.column_profiling_stats "
+                    f"WHERE table_name = '{fqtn}'"
+                ).collect()
+            except Exception as e:
+                logger.debug("Optional profiling enrichment skipped (%s): %s", fqtn, e)
+                return None
+
+        stats_rows = self.table_context.get("profiling_stats", _stats)
         if not stats_rows:
             return
-        # table-level row count
-        try:
-            snap = self.spark.sql(
-                f"SELECT row_count FROM {catalog}.{schema}.profiling_snapshots "
-                f"WHERE table_name = '{fqtn}' ORDER BY snapshot_time DESC LIMIT 1"
-            ).collect()
-            if snap:
-                self.prompt_content.setdefault("profiling", {})["row_count"] = snap[0]["row_count"]
-        except Exception:
-            pass
+
+        def _snap():
+            # table-level row count
+            try:
+                return self.spark.sql(
+                    f"SELECT row_count FROM {catalog}.{schema}.profiling_snapshots "
+                    f"WHERE table_name = '{fqtn}' ORDER BY snapshot_time DESC LIMIT 1"
+                ).collect()
+            except Exception:
+                return []
+
+        snap = self.table_context.get("profiling_snapshot", _snap)
+        if snap:
+            self.prompt_content.setdefault("profiling", {})["row_count"] = snap[0]["row_count"]
         col_meta = self.prompt_content.get("column_contents", {}).get("column_metadata", {})
         for r in stats_rows:
             cn = r["column_name"]
@@ -149,15 +183,19 @@ class Prompt(ABC):
         if not catalog or not schema:
             return
         fqtn = self.full_table_name
-        try:
-            row = self.spark.sql(
-                f"SELECT primary_key_columns, foreign_keys "
-                f"FROM {catalog}.{schema}.extended_table_metadata "
-                f"WHERE table_name = '{fqtn}' LIMIT 1"
-            ).collect()
-        except Exception as e:
-            logger.debug("Optional constraint enrichment skipped (%s): %s", fqtn, e)
-            return
+
+        def _fetch():
+            try:
+                return self.spark.sql(
+                    f"SELECT primary_key_columns, foreign_keys "
+                    f"FROM {catalog}.{schema}.extended_table_metadata "
+                    f"WHERE table_name = '{fqtn}' LIMIT 1"
+                ).collect()
+            except Exception as e:
+                logger.debug("Optional constraint enrichment skipped (%s): %s", fqtn, e)
+                return None
+
+        row = self.table_context.get("constraint_context", _fetch)
         if not row:
             return
         pk_cols = row[0]["primary_key_columns"] or []
@@ -233,17 +271,21 @@ class Prompt(ABC):
         if not catalog or not schema:
             return
         fqtn = self.full_table_name
-        try:
-            rows = self.spark.sql(
-                f"SELECT entity_type, confidence, entity_role "
-                f"FROM {catalog}.{schema}.ontology_entities "
-                f"WHERE ARRAY_CONTAINS(source_tables, '{fqtn}') "
-                f"AND entity_role = 'primary' "
-                f"ORDER BY confidence DESC LIMIT 1"
-            ).collect()
-        except Exception as e:
-            logger.debug("Optional ontology enrichment skipped (%s): %s", fqtn, e)
-            return
+
+        def _fetch():
+            try:
+                return self.spark.sql(
+                    f"SELECT entity_type, confidence, entity_role "
+                    f"FROM {catalog}.{schema}.ontology_entities "
+                    f"WHERE ARRAY_CONTAINS(source_tables, '{fqtn}') "
+                    f"AND entity_role = 'primary' "
+                    f"ORDER BY confidence DESC LIMIT 1"
+                ).collect()
+            except Exception as e:
+                logger.debug("Optional ontology enrichment skipped (%s): %s", fqtn, e)
+                return None
+
+        rows = self.table_context.get("ontology_entity", _fetch)
         if not rows:
             return
         entity_type = rows[0]["entity_type"]
@@ -272,14 +314,17 @@ class Prompt(ABC):
         fqtn = self.full_table_name
 
         # --- table-level comment ---
-        try:
-            tbl_kb = self.spark.sql(
-                f"SELECT comment FROM {catalog}.{schema}.table_knowledge_base "
-                f"WHERE table_name = '{fqtn}' LIMIT 1"
-            ).collect()
-        except Exception as e:
-            logger.debug("Optional KB table enrichment skipped (%s): %s", fqtn, e)
-            tbl_kb = []
+        def _tbl_kb():
+            try:
+                return self.spark.sql(
+                    f"SELECT comment FROM {catalog}.{schema}.table_knowledge_base "
+                    f"WHERE table_name = '{fqtn}' LIMIT 1"
+                ).collect()
+            except Exception as e:
+                logger.debug("Optional KB table enrichment skipped (%s): %s", fqtn, e)
+                return []
+
+        tbl_kb = self.table_context.get("kb_table", _tbl_kb)
 
         if tbl_kb:
             kb_comment = tbl_kb[0]["comment"]
@@ -290,14 +335,17 @@ class Prompt(ABC):
                 logger.info("KB table comment injected for %s", fqtn)
 
         # --- column-level comments ---
-        try:
-            col_rows = self.spark.sql(
-                f"SELECT column_name, comment FROM {catalog}.{schema}.column_knowledge_base "
-                f"WHERE table_name = '{fqtn}'"
-            ).collect()
-        except Exception as e:
-            logger.debug("Optional KB column enrichment skipped (%s): %s", fqtn, e)
-            col_rows = []
+        def _col_kb():
+            try:
+                return self.spark.sql(
+                    f"SELECT column_name, comment FROM {catalog}.{schema}.column_knowledge_base "
+                    f"WHERE table_name = '{fqtn}'"
+                ).collect()
+            except Exception as e:
+                logger.debug("Optional KB column enrichment skipped (%s): %s", fqtn, e)
+                return []
+
+        col_rows = self.table_context.get("kb_columns", _col_kb)
 
         if col_rows:
             kb_col_map = {r["column_name"]: r["comment"] for r in col_rows if r["comment"]}
@@ -502,19 +550,27 @@ class Prompt(ABC):
         """
         if not columns:
             return {}
-        try:
-            catalog, schema, table = self.full_table_name.split(".")
-            quoted = ", ".join(f"'{c.replace(chr(39), chr(39)*2)}'" for c in columns)
-            df = self.spark.sql(
-                f"SELECT column_name, data_type, comment "
-                f"FROM system.information_schema.columns "
-                f"WHERE table_catalog = '{catalog}' AND table_schema = '{schema}' "
-                f"AND table_name = '{table}' AND column_name IN ({quoted})"
-            )
-            rows = df.collect()
-        except Exception as e:
-            logger.warning("Failed to fetch column metadata from information_schema for %s: %s", self.full_table_name, e)
+
+        def _fetch():
+            # Whole table in one query, shared by every chunk via table_context.
+            try:
+                catalog, schema, table = self.full_table_name.split(".")
+                df = self.spark.sql(
+                    f"SELECT column_name, data_type, comment "
+                    f"FROM system.information_schema.columns "
+                    f"WHERE table_catalog = '{catalog}' AND table_schema = '{schema}' "
+                    f"AND table_name = '{table}'"
+                )
+                return df.collect()
+            except Exception as e:
+                logger.warning("Failed to fetch column metadata from information_schema for %s: %s", self.full_table_name, e)
+                return None
+
+        all_rows = self.table_context.get("info_schema_columns", _fetch)
+        if all_rows is None:
             return {}
+        wanted = set(columns)
+        rows = [r for r in all_rows if r["column_name"] in wanted]
         excluded = self._excluded_info_names()
         result = {}
         for row in rows:
@@ -671,6 +727,10 @@ class Prompt(ABC):
         return []
 
     def get_column_tags(self) -> Dict[str, Dict[str, str]]:
+        """Memoized per table; see ``_query_column_tags``."""
+        return self.table_context.get("column_tags", self._query_column_tags)
+
+    def _query_column_tags(self) -> Dict[str, Dict[str, str]]:
         """
         Get column tags from the information schema, filtering out biasing tags based on mode.
 
@@ -712,6 +772,10 @@ class Prompt(ABC):
             return {}
 
     def get_table_tags(self) -> str:
+        """Memoized per table; see ``_query_table_tags``."""
+        return self.table_context.get("table_tags", self._query_table_tags)
+
+    def _query_table_tags(self) -> str:
         """
         Get table tags from the information schema, filtering out biasing tags based on mode.
 
@@ -741,6 +805,10 @@ class Prompt(ABC):
             return "[]"
 
     def get_table_constraints(self) -> str:
+        """Memoized per table; see ``_query_table_constraints``."""
+        return self.table_context.get("table_constraints", self._query_table_constraints)
+
+    def _query_table_constraints(self) -> str:
         """
         Get table constraints from the information schema.
 
@@ -770,6 +838,10 @@ class Prompt(ABC):
             return "[]"
 
     def get_table_comment(self) -> str:
+        """Memoized per table; see ``_query_table_comment``."""
+        return self.table_context.get("table_comment", self._query_table_comment)
+
+    def _query_table_comment(self) -> str:
         """
         Get table comment from the information schema.
 
@@ -814,14 +886,13 @@ class Prompt(ABC):
         Returns:
             str: JSON string representation of the DataFrame.
         """
-        if df.isEmpty():
+        # One collect; an extra isEmpty() first was a second round trip per call.
+        json_strings = df.select(to_json(struct("*")).alias("json_data")).collect()
+        if not json_strings:
+            # Historical empty value; kept so prompt text is unchanged.
             return {}
-        else:
-            json_df = df.select(to_json(struct("*")).alias("json_data"))
-            json_strings = json_df.collect()
-            json_response = ",".join([row.json_data for row in json_strings])
-            json_response = "[" + json_response + "]"
-            logger.debug("json response in prompt: %s", json_response)
+        json_response = "[" + ",".join(row.json_data for row in json_strings) + "]"
+        logger.debug("json response in prompt: %s", json_response)
         return json_response
 
 
@@ -1215,7 +1286,7 @@ class PromptFactory:
     """
 
     @staticmethod
-    def create_prompt(config, df, full_table_name) -> Prompt:
+    def create_prompt(config, df, full_table_name, table_context=None) -> Prompt:
         """
         Create a prompt based on the configuration.
 
@@ -1223,16 +1294,19 @@ class PromptFactory:
             config (Any): Configuration object.
             df (DataFrame): Spark DataFrame.
             full_table_name (str): Full table name in the format 'catalog.schema.table'.
+            table_context (TableContext, optional): per-table memo shared by all
+                chunk prompts of one table.
 
         Returns:
             Prompt: A prompt object.
         """
+        args = (config, df, full_table_name, table_context)
         if config.mode == "comment" and config.allow_data_in_comments:
-            return CommentPrompt(config, df, full_table_name)
+            return CommentPrompt(*args)
         if config.mode == "comment":
-            return CommentNoDataPrompt(config, df, full_table_name)
+            return CommentNoDataPrompt(*args)
         if config.mode == "pi":
-            return PIPrompt(config, df, full_table_name)
+            return PIPrompt(*args)
         if config.mode == "domain":
-            return DomainPrompt(config, df, full_table_name)
+            return DomainPrompt(*args)
         raise ValueError("Invalid mode. Use 'pi', 'comment', or 'domain'.")

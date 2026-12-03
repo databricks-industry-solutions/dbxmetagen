@@ -56,7 +56,7 @@ from dbxmetagen.config import MetadataConfig
 from dbxmetagen.databricks_utils import quote_fqn
 from dbxmetagen.table_filter import is_infrastructure_table
 from dbxmetagen.sampling import determine_sampling_ratio
-from dbxmetagen.prompts import Prompt, PIPrompt, CommentPrompt, PromptFactory
+from dbxmetagen.prompts import Prompt, PIPrompt, CommentPrompt, PromptFactory, TableContext
 from dbxmetagen.error_handling import exponential_backoff, validate_csv
 from dbxmetagen.comment_summarizer import TableCommentSummarizer
 from dbxmetagen.metadata_generator import (
@@ -2511,12 +2511,17 @@ def get_generated_metadata_data_aware(
         nrows = df.count()
     chunked_dfs = chunk_df(df, config.columns_per_call)
     chat_response = None
+    # Table-level lookups (tags, constraints, comment, KB, ontology, ...) are
+    # fetched once and shared by every chunk's prompt.
+    table_context = TableContext()
     for i, chunk in enumerate(chunked_dfs):
         sampled_chunk = sample_df(
             chunk, nrows, config.sample_size,
             federation_mode=getattr(config, "federation_mode", False),
         )
-        prompt = PromptFactory.create_prompt(config, sampled_chunk, full_table_name)
+        prompt = PromptFactory.create_prompt(
+            config, sampled_chunk, full_table_name, table_context=table_context
+        )
         if getattr(config, "use_kb_comments", False):
             prompt.enrich_from_knowledge_base()
         if getattr(config, "use_ontology_context", False):
