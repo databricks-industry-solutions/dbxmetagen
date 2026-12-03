@@ -477,6 +477,18 @@ All output tables are standard Delta tables in your output schema (`{catalog}.{s
 
 The ontology and graph system is inspired by semantic web standards (RDF, OWL, SHACL) but stores everything in Delta tables queryable via SQL. Industry bundles align with domain standards (FHIR, OMOP, Schema.org). See [docs/formal_semantics.md](docs/formal_semantics.md) for a detailed comparison.
 
+### Running without an ontology
+
+Set `ontology_bundle` to `none` (or `off`) when no ontology fits your estate. In the app, pick **None (no ontology)**. With the ontology off:
+
+- The ontology tasks in the analytics pipeline (`build_ontology_vector_index`, `build_ontology`, `validate_ontology`, `refresh_ontology_edges`) exit early and report `skipped: ontology disabled`. The rest of the pipeline runs as usual.
+- FK prediction ignores every ontology-derived signal, including ontology rows left by an earlier run. Name, embedding and value-overlap evidence still apply.
+- Domain classification uses the general taxonomy unless you set `domain_config_path`.
+
+An empty `ontology_bundle` is different: it means the default generic ontology (`general`). With no `domain_config_path`, an empty bundle now uses the general domain taxonomy. Earlier versions fell back to the healthcare taxonomy without saying so. For healthcare domains, choose the `healthcare` bundle or set `domain_config_path`.
+
+Switching an output schema that already has ontology output to `none` stops any *new* ontology influence right away. Old rows stay visible in ontology views until you clean them up. To remove them, run the full analytics pipeline once with `ontology_bundle=none`, `sweep_stale_entities=true`, `sweep_stale_edges=true` and `incremental=false`. That run deletes auto-discovered entities and column properties on the tables in scope (steward-locked rows are kept) and retracts ontology-derived FK predictions. Ontology edges in `graph_edges` are cleared only when `table_names` is empty (the whole output schema), because that sweep is schema-wide.
+
 ## Human Review
 
 Every pipeline step produces AI-generated output meant to be reviewed before it's applied to Unity Catalog. By default, `apply_ddl=false` -- nothing touches your catalog until you review and apply.

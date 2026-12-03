@@ -253,6 +253,9 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
       .then(d => { if (d) setHasRun(!!d.has_run) }).catch(() => {})
   }, [loadBundles])
 
+  // 'none' (alias 'off') turns the ontology off end to end; '' means the default
+  // generic ontology (the job's ontology_bundle default).
+  const noOntology = ['none', 'off'].includes((ontologyBundle || '').toLowerCase())
   const hasDomainSource = !!(ontologyBundle || domainConfig)
 
   const generateDomainConfig = async () => {
@@ -270,8 +273,8 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
       const list = await fetch('/api/domain-configs').then(r => r.ok ? r.json() : [])
       setDomainConfigs(list)
       // Auto-select the new taxonomy (domain-only selection: taxonomy, no ontology).
-      setDomainConfig(j.key); setOntologyBundle('')
-      try { localStorage.setItem('dbxmetagen_ontologyBundle', '') } catch {}
+      setDomainConfig(j.key); setOntologyBundle('none')
+      try { localStorage.setItem('dbxmetagen_ontologyBundle', 'none') } catch {}
       setDomainGenFile(null); setDomainGenName('')
     } catch (e) {
       setDomainGenResult({ error: e.message || 'Network error' })
@@ -358,15 +361,15 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
                   </>)
                 })()}
               </label>
-              <select value={ontologyBundle || (domainConfig ? `domain:${domainConfig}` : '')} onChange={e => {
+              <select value={(domainConfig && (!ontologyBundle || noOntology)) ? `domain:${domainConfig}` : ontologyBundle} onChange={e => {
                 const raw = e.target.value
                 if (raw.startsWith('domain:')) {
                   // Domain-only selection: a standalone domain taxonomy with no ontology.
                   // For customers who want domain classification but not a full ontology.
                   const dk = raw.slice('domain:'.length)
                   setDomainConfig(dk)
-                  setOntologyBundle('')
-                  try { localStorage.setItem('dbxmetagen_ontologyBundle', '') } catch {}
+                  setOntologyBundle('none')
+                  try { localStorage.setItem('dbxmetagen_ontologyBundle', 'none') } catch {}
                   return
                 }
                 setOntologyBundle(raw)
@@ -376,7 +379,8 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
                 // curated/formal bundle so we never send a stale invisible override.
                 if (!bundles.find(b => b.key === raw)?.custom) setDomainConfig('')
               }} className="select-base">
-                <option value="">(None — use default domain list only)</option>
+                <option value="">Default (general ontology)</option>
+                <option value="none">None (no ontology)</option>
                 {bundles.length > 0 && (() => {
                   const custom = bundles.filter(b => b.custom)
                   const formal = bundles.filter(b => !b.custom && b.bundle_type === 'formal_ontology')
@@ -559,7 +563,7 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
               {/* Domains derive from the selected bundle automatically. The
                   explicit Domain Taxonomy control only surfaces for custom-imported
                   ontologies, which carry entity types but no domain definitions. */}
-              {ontologyBundle && !bundles.find(b => b.key === ontologyBundle)?.custom && (
+              {ontologyBundle && !noOntology && !bundles.find(b => b.key === ontologyBundle)?.custom && (
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-2 flex items-center gap-1.5">
                   Domains come from the selected industry bundle.
                   <InfoTip text="Each ontology bundle carries its own business-domain list, used for domain classification. No separate taxonomy selection is needed. Custom-imported ontologies (.ttl/.owl/.rdf) are the exception — they define entity types but no domains, so they show a taxonomy picker here." />
@@ -740,8 +744,8 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
             )}
 
             {!simplified && <p className="text-xs text-slate-500 dark:text-slate-400 mt-2 font-medium">
-              Ontology: {ontologyBundle ? bundles.find(b => b.key === ontologyBundle)?.name || ontologyBundle : <em>None</em>}
-              {' | '}Domains: {domainConfig ? domainConfigs.find(d => d.key === domainConfig)?.name || domainConfig : (ontologyBundle ? 'from selected ontology' : <em>none</em>)}
+              Ontology: {noOntology ? <em>None (off)</em> : (ontologyBundle ? bundles.find(b => b.key === ontologyBundle)?.name || ontologyBundle : 'Default (general)')}
+              {' | '}Domains: {domainConfig ? domainConfigs.find(d => d.key === domainConfig)?.name || domainConfig : ((noOntology || !ontologyBundle) ? 'general taxonomy' : 'from selected ontology')}
             </p>}
             {/* Primary generate: main click runs all 3 modes (KB-enriched by
                 default); the caret dropdown picks all-3 or a single mode. */}

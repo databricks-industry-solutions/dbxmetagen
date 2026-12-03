@@ -522,8 +522,11 @@ class GenieContextAssembler:
         globbing every YAML in the bundles directory.
         """
         import yaml
+        from dbxmetagen.ontology_resolve import is_ontology_disabled
 
         bundle_name = self.ontology_bundle
+        if is_ontology_disabled(bundle_name):
+            return []
         candidates = [
             f"configurations/ontology_bundles/{bundle_name}.yaml",
             f"../configurations/ontology_bundles/{bundle_name}.yaml",

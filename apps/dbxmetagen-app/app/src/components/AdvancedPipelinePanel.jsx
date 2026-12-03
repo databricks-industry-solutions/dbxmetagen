@@ -117,7 +117,7 @@ export default function AdvancedPipelinePanel({
 
   const chooseBundle = (b) => {
     setOntologyBundle(b)
-    try { if (b) localStorage.setItem(BUNDLE_LS_KEY, b) } catch { /* ignore */ }
+    try { localStorage.setItem(BUNDLE_LS_KEY, b || '') } catch { /* ignore */ }
   }
 
   // Track ONLY the run this panel launched (by run_id), so a pre-existing or
@@ -208,9 +208,10 @@ export default function AdvancedPipelinePanel({
 
       {/* Ontology bundle selector (required) */}
       <div>
-        <label className="text-xs text-slate-500 dark:text-slate-400 mb-1 block">Ontology bundle <span className="text-slate-400">(required)</span></label>
+        <label className="text-xs text-slate-500 dark:text-slate-400 mb-1 block">Ontology bundle</label>
         <select value={ontologyBundle} onChange={e => chooseBundle(e.target.value)} className="input-base !text-xs" disabled={bundlesLoading}>
-          <option value="">{bundlesLoading ? 'Loading bundles…' : 'Select an ontology bundle…'}</option>
+          <option value="">{bundlesLoading ? 'Loading bundles…' : 'Default (general ontology)'}</option>
+          <option value="none">None (no ontology)</option>
           {bundles.map(b => {
             // The value MUST be the bundle KEY (file stem, e.g. "fhir_r4") --
             // that's what resolve_bundle_path() expects. b.name is the friendly
@@ -221,9 +222,13 @@ export default function AdvancedPipelinePanel({
             return <option key={key} value={key}>{label}</option>
           })}
         </select>
-        {!ontologyBundle && (
-          <p className="text-xs text-amber-600 dark:text-amber-400 mt-1">
-            Select an ontology bundle to run the pipeline.{onNavigate && <> Need a custom one? <button onClick={() => onNavigate('ontologyBuilder')} className="font-semibold text-dbx-lava hover:underline">Build an ontology &rarr;</button></>}
+        {['none', 'off'].includes((ontologyBundle || '').toLowerCase()) ? (
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            Ontology off: entity classification and ontology FK signals are skipped; domains use the general taxonomy. To remove ontology output left by an earlier run, enable the stale-data sweep and leave Incremental unchecked.
+          </p>
+        ) : !ontologyBundle && onNavigate && (
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            Need a custom ontology? <button onClick={() => onNavigate('ontologyBuilder')} className="font-semibold text-dbx-lava hover:underline">Build an ontology &rarr;</button>
           </p>
         )}
       </div>
@@ -300,8 +305,8 @@ export default function AdvancedPipelinePanel({
 
       {/* Run controls */}
       <div className="flex items-center gap-3 flex-wrap">
-        <button onClick={launch} disabled={!!runningAction || !scopeReady || !ontologyBundle}
-          title={!ontologyBundle ? 'Select an ontology bundle to run the pipeline' : (!scopeReady ? 'A catalog and schema are required' : '')}
+        <button onClick={launch} disabled={!!runningAction || !scopeReady}
+          title={!scopeReady ? 'A catalog and schema are required' : ''}
           className="btn-primary btn-md">
           {isRunning ? 'Running…' : (tableCount > 0 ? `Run pipeline (${tableCount} table${tableCount === 1 ? '' : 's'})` : 'Run analytics pipeline')}
         </button>

@@ -253,6 +253,10 @@ class FKPredictionConfig:
     apply_ddl: bool = False
     dry_run: bool = False
     ontology_match_bonus_weight: float = 0.15
+    # False = ignore every ontology-derived signal (relationship and column-property
+    # candidates, typed pairs, entity match, ontology PK flags), including rows already
+    # stored by an earlier run. Forced off when ontology_bundle is 'none'/'off'.
+    use_ontology_signals: bool = True
     same_schema_bonus: float = 0.10
     cross_schema_penalty: float = -0.10
     rule_score_min_for_ai: float = 0.50
@@ -888,6 +892,8 @@ class FKPredictor:
         ontology entity/property type -- used to RELAX the containment bar (ontology as a
         strong corroborating signal, never a gate). Best-effort; empty on any failure."""
         pairs: set = set()
+        if not self.config.use_ontology_signals:
+            return pairs
         try:
             cp = self.config.fq(self.config.column_properties_table)
             rows = self.spark.sql(
@@ -915,15 +921,19 @@ class FKPredictor:
         ont_ent = self.config.fq(self.config.ontology_entities_table)
         nodes = self.config.fq(self.config.nodes_table)
         k = self.config.max_candidates_per_table_pair
+        empty = self.spark.createDataFrame(
+            [], "col_a STRING, col_b STRING, col_similarity DOUBLE, "
+            "table_a STRING, table_b STRING, dtype_a STRING, dtype_b STRING, "
+            "table_similarity DOUBLE, source_rank INT, query_hit_count INT"
+        )
+        if not self.config.use_ontology_signals:
+            logger.info("Ontology signals off: no ontology relationship candidates")
+            return empty
         try:
             self.spark.sql(f"SELECT 1 FROM {ont_rels} LIMIT 1").collect()
         except Exception:
             logger.info("ontology_relationships table not available, skipping")
-            return self.spark.createDataFrame(
-                [], "col_a STRING, col_b STRING, col_similarity DOUBLE, "
-                "table_a STRING, table_b STRING, dtype_a STRING, dtype_b STRING, "
-                "table_similarity DOUBLE, source_rank INT, query_hit_count INT"
-            )
+            return empty
 
         block_filter = ""
         if not self.config.ontology_cross_block:
@@ -1044,6 +1054,9 @@ class FKPredictor:
             "table_a STRING, table_b STRING, dtype_a STRING, dtype_b STRING, "
             "table_similarity DOUBLE, source_rank INT, query_hit_count INT"
         )
+        if not self.config.use_ontology_signals:
+            logger.info("Ontology signals off: no column-property candidates")
+            return empty
         try:
             self.spark.sql(f"SELECT 1 FROM {cp} LIMIT 1").collect()
         except Exception:
@@ -1339,7 +1352,7 @@ class FKPredictor:
         """
         ont = self.config.fq(self.config.ontology_entities_table)
         ont_rels = self.config.fq(self.config.ontology_relationships_table)
-        ent_cols = self._table_columns(ont)
+        ent_cols = self._table_columns(ont) if self.config.use_ontology_signals else []
         if not ent_cols:
             return candidates.withColumn("entity_match", F.lit(0.0)) \
                 .withColumn("entity_type_a", F.lit(None).cast("string")) \
@@ -1577,6 +1590,8 @@ class FKPredictor:
         """Add is_pk_a / is_pk_b flags from ontology_column_properties primary_key classification."""
         cp = self.config.fq(self.config.column_properties_table)
         _default = candidates.withColumn("is_pk_a", F.lit(False)).withColumn("is_pk_b", F.lit(False))
+        if not self.config.use_ontology_signals:
+            return _default
         try:
             pk_fqns = [
                 r.pk_fqn for r in self.spark.sql(f"""
@@ -3358,8 +3373,20 @@ def predict_foreign_keys(
     fk_data_overlap_max_candidates: int = 2000,
     fk_mirror_uniqueness_threshold: float = 0.95,
     diagnostics: bool = False,
+    ontology_bundle: Optional[str] = None,
+    use_ontology_signals: bool = True,
+    ontology_match_bonus_weight: float = 0.15,
 ) -> Dict[str, Any]:
-    """Convenience function to run FK prediction."""
+    """Convenience function to run FK prediction.
+
+    ``ontology_bundle='none'`` (or ``'off'``) forces ``use_ontology_signals`` off, so
+    ontology rows stored by an earlier run never influence the result.
+    """
+    from dbxmetagen.ontology_resolve import is_ontology_disabled
+    if is_ontology_disabled(ontology_bundle):
+        if use_ontology_signals:
+            logger.info("ontology_bundle='%s': ontology FK signals forced off", ontology_bundle)
+        use_ontology_signals = False
     from dbxmetagen.processing import _check_federation_guard
     _check_federation_guard(spark, catalog_name, schema_name, table_names, federation_mode)
 
@@ -3397,6 +3424,8 @@ def predict_foreign_keys(
         fk_data_overlap_max_candidates=fk_data_overlap_max_candidates,
         fk_mirror_uniqueness_threshold=fk_mirror_uniqueness_threshold,
         diagnostics=diagnostics,
+        use_ontology_signals=use_ontology_signals,
+        ontology_match_bonus_weight=ontology_match_bonus_weight,
     )
     predictor = FKPredictor(spark, config)
     return predictor.run(sweep_stale=sweep_stale)

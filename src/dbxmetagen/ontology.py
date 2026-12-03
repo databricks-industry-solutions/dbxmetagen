@@ -853,7 +853,17 @@ def resolve_bundle_path(
     Volume is the fallback for app-imported bundles that aren't shipped in the
     wheel. ``catalog_name``/``schema_name`` are required to search the Volume;
     ``volume_name`` defaults to ``$VOLUME_NAME`` or ``generated_metadata``.
+
+    Raises ``ValueError`` for an empty name or a disabled one (``none``/``off``):
+    those are not bundle files. Callers resolve ``''`` via
+    ``ontology_resolve.effective_bundle`` and skip work when the ontology is off.
     """
+    from dbxmetagen.ontology_resolve import is_ontology_disabled
+
+    if not (bundle_name or "").strip():
+        raise ValueError("resolve_bundle_path: empty bundle name (resolve '' with effective_bundle first)")
+    if is_ontology_disabled(bundle_name):
+        raise ValueError(f"resolve_bundle_path: ontology is disabled ('{bundle_name}'); there is no bundle to resolve")
     stem = bundle_name[:-len(".yaml")] if bundle_name.endswith(".yaml") else bundle_name
     filename = f"{stem}.yaml"
     # Defense-in-depth: a display label ("FHIR R4", "OMOP CDM") may reach here
@@ -1443,6 +1453,17 @@ class EntityDiscoverer:
         self._three_pass_available = None
         self._tier_dir = None
 
+        # One resolution of the bundle in effect, shared by the tier-index loader
+        # and the entity stamp (they used to disagree on '' -> general vs healthcare).
+        from dbxmetagen.ontology_resolve import effective_bundle, DEFAULT_BUNDLE
+        _loaded_from = _resolve_ontology_config_path(
+            getattr(config, "config_path", _DEFAULT_ONTOLOGY_CONFIG_PATH) or _DEFAULT_ONTOLOGY_CONFIG_PATH,
+            getattr(config, "ontology_bundle", "") or "",
+        )
+        self._effective_bundle = (
+            effective_bundle(getattr(config, "ontology_bundle", ""), _loaded_from) or DEFAULT_BUNDLE
+        )
+
     def _build_bundle_geo_patterns(self) -> frozenset:
         """Collect keywords + typical_attributes from Geographic entities in the bundle."""
         geo_names = set()
@@ -1994,7 +2015,7 @@ class EntityDiscoverer:
         if self._three_pass_available is None:
             try:
                 from dbxmetagen.ontology_index import OntologyIndexLoader
-                bundle = self.config.ontology_bundle or "general"
+                bundle = getattr(self, "_effective_bundle", None) or "general"
                 resolved_yaml = resolve_bundle_path(
                     bundle, self.config.catalog_name, self.config.schema_name
                 )
@@ -2050,7 +2071,7 @@ class EntityDiscoverer:
 
         from dbxmetagen.ontology_provenance import compute_tier_index_hash, read_bundle_metadata_version
 
-        bundle = self.config.ontology_bundle or "healthcare"
+        bundle = getattr(self, "_effective_bundle", None) or "general"
         bundle_yaml = Path(
             resolve_bundle_path(bundle, self.config.catalog_name, self.config.schema_name)
         )
@@ -7048,3 +7069,94 @@ def build_ontology(
     )
     builder = OntologyBuilder(spark, config, model_endpoint=model_endpoint)
     return builder.run(apply_tags=apply_tags, sweep_stale_entities=sweep_stale_entities)
+
+
+def _table_scope_predicate(column: str, table_names: Optional[list]) -> str:
+    """SQL predicate (no leading AND) on a scalar table-name column; "" when unscoped.
+
+    Supports literal FQNs and ``catalog.schema.*`` wildcards, like
+    ``OntologyBuilder._source_tables_scope_predicate`` does for the array column.
+    """
+    if not table_names:
+        return ""
+    literals: list = []
+    parts: list = []
+    for t in table_names:
+        esc = t.replace("\\", "\\\\").replace("'", "''")
+        if esc.endswith(".*"):
+            parts.append(f"{column} LIKE '{esc[:-2]}.%'")
+        else:
+            literals.append(f"'{esc}'")
+    if literals:
+        parts.insert(0, f"{column} IN ({', '.join(literals)})")
+    return " OR ".join(parts)
+
+
+def cleanup_disabled_ontology(
+    spark: SparkSession,
+    catalog_name: str,
+    schema_name: str,
+    table_names: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Remove ontology output when an output schema is switched to ``ontology_bundle='none'``.
+
+    Called by the build_ontology task only when the ontology is disabled AND
+    ``sweep_stale_entities`` is on AND the run is not incremental. Reuses the existing
+    table-scoped entity purge, so steward-locked rows (``auto_discovered=FALSE``) survive.
+
+    * Auto-discovered entities (and their orphan ``entity::*`` nodes) on the run's tables.
+    * Auto-discovered column properties on the same tables.
+    * Ontology edges, but ONLY for a whole-schema run (empty ``table_names``): the edge
+      sweep is scoped by source_system, not by table, so a subset run would delete edges
+      that other tables still own. Subset runs skip it and say so.
+
+    Ontology-derived FK predictions are retracted by the FK task's own sweep. Missing
+    tables (a schema that never ran the ontology) are a no-op.
+    """
+    from dbxmetagen.knowledge_graph import EDGE_SCHEMA, merge_edges
+
+    cfg = OntologyConfig(catalog_name=catalog_name, schema_name=schema_name, ontology_bundle="none",
+                         table_names=table_names)
+    result: Dict[str, Any] = {"entities_deleted": 0, "column_properties_deleted": 0,
+                              "ontology_edges_swept": False, "edge_sweep_skipped_reason": ""}
+
+    def _exists(fq: str) -> bool:
+        try:
+            return bool(spark.catalog.tableExists(fq))
+        except Exception:
+            return False
+
+    if _exists(cfg.fully_qualified_entities):
+        purger = OntologyBuilder.__new__(OntologyBuilder)
+        purger.spark = spark
+        purger.config = cfg
+        result["entities_deleted"] = purger._purge_entities_for_rebuild(table_names)
+
+    cp_table = cfg.fully_qualified_column_properties
+    if _exists(cp_table):
+        where = "COALESCE(auto_discovered, TRUE) = TRUE"
+        scope = _table_scope_predicate("table_name", table_names)
+        if scope:
+            where += f" AND ({scope})"
+        try:
+            result["column_properties_deleted"] = spark.sql(
+                f"SELECT COUNT(*) AS c FROM {cp_table} WHERE {where}"
+            ).collect()[0].c
+            spark.sql(f"DELETE FROM {cp_table} WHERE {where}")
+        except Exception as e:
+            logger.warning("Could not delete ontology column properties: %s", e)
+
+    edges_table = f"{catalog_name}.{schema_name}.graph_edges"
+    if table_names:
+        result["edge_sweep_skipped_reason"] = (
+            "table-scoped run: the ontology edge sweep is schema-wide, so it only runs when "
+            "table_names is empty (whole output schema switched to none)"
+        )
+        logger.warning("Ontology edge sweep skipped: %s", result["edge_sweep_skipped_reason"])
+    elif _exists(edges_table):
+        ddl = ", ".join(f"{n.strip('`')} {t}" for n, t in EDGE_SCHEMA)
+        merge_edges(spark, edges_table, spark.createDataFrame([], ddl), "ontology", sweep_stale=True)
+        result["ontology_edges_swept"] = True
+
+    logger.warning("Ontology disabled cleanup (scope=%s): %s", table_names or "all", result)
+    return result
