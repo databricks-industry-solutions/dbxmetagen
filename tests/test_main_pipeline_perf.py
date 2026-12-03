@@ -680,3 +680,94 @@ class TestNoRedundantMaterializations(_ProcessingStubs):
             pm._export_table_to_tsv(df, cfg)
         df.write.mode.assert_not_called()
         df.count.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Review TSV: appended locally per table, uploaded every K tables + at run end
+# ---------------------------------------------------------------------------
+
+
+class TestReviewTsvFlush(_ProcessingStubs):
+    def _export(self, cfg, n, tmp_path, files_client):
+        import pandas as pd
+
+        pm = self.pm
+        local = tmp_path / "review.tsv"
+
+        def fake_to_tsv(df, path):
+            pd.DataFrame({"x": [1]}).to_csv(local, sep="\t", mode="a",
+                                            header=not local.exists(), index=False)
+
+        with patch.object(pm, "get_current_user", return_value="u@example.com"), \
+             patch.object(pm, "sanitize_user_identifier", return_value="u"), \
+             patch.object(pm, "output_df_pandas_to_tsv", side_effect=fake_to_tsv), \
+             patch.object(pm, "_get_files_client", return_value=files_client):
+            for _ in range(n):
+                pm._export_table_to_tsv(MagicMock(), cfg)
+            # Point the pending local path at our temp file for flushing.
+            cfg._review_tsv_pending = (str(local), cfg._review_tsv_pending[1])
+            pm.flush_review_tsv(cfg)
+        return local
+
+    def test_upload_once_at_end_for_few_tables(self, tmp_path):
+        files = MagicMock()
+        cfg = _cfg(volume_name="vol", log_timestamp="20260101000000")
+        local = self._export(cfg, 3, tmp_path, files)
+        assert files.files.upload.call_count == 1
+        assert local.read_text().count("x\n") == 1  # single header
+        assert local.read_text().count("1\n") == 3
+
+    def test_periodic_flush_for_many_tables(self, tmp_path):
+        pm = self.pm
+        files = MagicMock()
+        cfg = _cfg(volume_name="vol", log_timestamp="20260101000000")
+        with patch.object(pm, "_REVIEW_TSV_FLUSH_EVERY", 2), \
+             patch("builtins.open", MagicMock()):
+            # Periodic flushes inside the loop read the (mocked) local file.
+            with patch.object(pm, "get_current_user", return_value="u@example.com"), \
+                 patch.object(pm, "sanitize_user_identifier", return_value="u"), \
+                 patch.object(pm, "output_df_pandas_to_tsv"), \
+                 patch.object(pm, "_get_files_client", return_value=files):
+                for _ in range(5):
+                    pm._export_table_to_tsv(MagicMock(), cfg)
+                pm.flush_review_tsv(cfg)
+        # flushes after tables 2 and 4, then the final flush for table 5
+        assert files.files.upload.call_count == 3
+
+    def test_flush_is_noop_when_nothing_pending(self):
+        files = MagicMock()
+        with patch.object(self.pm, "_get_files_client", return_value=files):
+            assert self.pm.flush_review_tsv(_cfg()) is False
+        files.files.upload.assert_not_called()
+
+    def test_upload_failure_falls_back_and_never_raises(self, tmp_path):
+        pm = self.pm
+        local = tmp_path / "r.tsv"
+        local.write_text("a\n1\n")
+        target = tmp_path / "out" / "r.tsv"
+        cfg = _cfg()
+        cfg._review_tsv_pending = (str(local), str(target))
+        cfg._review_tsv_unflushed = 1
+        files = MagicMock()
+        files.files.upload.side_effect = RuntimeError("no files api")
+        with patch.object(pm, "_get_files_client", return_value=files):
+            assert pm.flush_review_tsv(cfg) is True
+        assert target.read_text() == "a\n1\n"
+        assert cfg._review_tsv_unflushed == 0
+
+
+class TestRunLevelFlush(_ProcessingStubs):
+    def test_flush_runs_even_when_a_table_raises_out_of_the_loop(self):
+        pm = self.pm
+        cfg = _cfg(table_names=["cat.sch.t"], control_table=None, reviewable_output_format="tsv")
+        with patch.object(pm, "SparkSession"), \
+             patch.object(pm, "validate_optional_tables"), \
+             patch.object(pm, "_check_federation_guard"), \
+             patch.object(pm, "table_exists_uc", return_value=True), \
+             patch.object(pm, "process_and_add_ddl", side_effect=RuntimeError("x")), \
+             patch.object(pm, "write_to_log_table", side_effect=KeyboardInterrupt), \
+             patch.object(pm, "flush_review_tsv") as flush:
+            with pytest.raises(KeyboardInterrupt):
+                pm.generate_and_persist_metadata(cfg)
+        flush.assert_called_once_with(cfg)
+        assert cfg.log_timestamp

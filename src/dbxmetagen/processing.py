@@ -1570,6 +1570,56 @@ def output_df_pandas_to_tsv(df, output_file):
     )
 
 
+_REVIEW_TSV_FLUSH_EVERY = 25
+_files_client = None
+
+
+def _get_files_client():
+    """WorkspaceClient reused for review-TSV uploads (it refreshes its own auth)."""
+    global _files_client
+    if _files_client is None:
+        from databricks.sdk import WorkspaceClient
+
+        _files_client = WorkspaceClient()
+    return _files_client
+
+
+def flush_review_tsv(config) -> bool:
+    """Upload the run's local review TSV to its volume path if it has new rows.
+
+    Returns True when an upload (or the direct-write fallback) succeeded. Never
+    raises: a failed review-file upload must not fail metadata generation, which
+    is already persisted in metadata_generation_log.
+    """
+    pending = getattr(config, "_review_tsv_pending", None)
+    if not pending or not getattr(config, "_review_tsv_unflushed", 0):
+        return False
+    local_path, output_file = pending
+    try:
+        with open(local_path, "rb") as src_file:
+            file_content = src_file.read()
+    except Exception as e:  # noqa: BLE001
+        print(f"Review TSV flush skipped, cannot read {local_path}: {e}")
+        return False
+    try:
+        # Files API upload creates parent directories.
+        _get_files_client().files.upload(output_file, file_content, overwrite=True)
+        print(f"Successfully wrote TSV file to: {output_file}")
+    except Exception as upload_error:  # noqa: BLE001
+        print(f"WorkspaceClient upload failed: {upload_error}")
+        print("Attempting direct file write fallback...")
+        try:
+            create_folder_if_not_exists(os.path.dirname(output_file))
+            with open(output_file, "wb") as dest_file:
+                dest_file.write(file_content)
+            print(f"Successfully wrote TSV file via fallback: {output_file}")
+        except Exception as e:  # noqa: BLE001
+            print(f"Error writing review TSV to '{output_file}': {e}")
+            return False
+    config._review_tsv_unflushed = 0
+    return True
+
+
 def _export_table_to_tsv(df, config):
     """
     Appends one table's metadata rows to the run's review TSV in a volume.
@@ -1609,50 +1659,29 @@ def _export_table_to_tsv(df, config):
         output_file = (
             f"{folder_path}review_metadata_{config.mode}_{config.log_timestamp}.tsv"
         )
+        # Keep one target per run, even if the run crosses midnight.
+        pending = getattr(config, "_review_tsv_pending", None)
+        if pending and pending[0] == local_path:
+            output_file = pending[1]
 
-        try:
-            create_folder_if_not_exists(folder_path)
-        except Exception as e:
-            print(f"Error creating output directory '{folder_path}': {str(e)}")
-            return False
-
-        print(f"Writing to TSV file: {output_file}")
+        print(f"Appending to review TSV (uploaded to {output_file})")
 
         # No staging table: the TSV is built from this DataFrame directly (one
         # table's metadata rows, small). A temp Delta table used to be appended
         # here but was never read -- only dropped in main.cleanup_resources, which
         # still drops it to clean up after older versions.
         try:
-            # Write to local temp file first
+            # Append locally; the volume copy is refreshed by flush_review_tsv every
+            # _REVIEW_TSV_FLUSH_EVERY tables and at the end of the run. Uploading
+            # the whole (growing) file after every table was quadratic in tables.
             output_df_pandas_to_tsv(df, local_path)
-
-            # Use Databricks SDK WorkspaceClient for proper Unity Catalog volume writing
-            try:
-                from databricks.sdk import WorkspaceClient
-
-                w = WorkspaceClient()
-
-                # Read the local file content
-                with open(local_path, "rb") as src_file:
-                    file_content = src_file.read()
-
-                # Upload to Unity Catalog volume using WorkspaceClient (creates directories automatically)
-                w.files.upload(output_file, file_content, overwrite=True)
-                print(f"Successfully wrote TSV file to: {output_file}")
-
-            except Exception as upload_error:
-                print(f"WorkspaceClient upload failed: {upload_error}")
-                # Fallback: try direct file write
-                print("Attempting direct file write fallback...")
-                with open(local_path, "r", encoding="utf-8") as src_file:
-                    tsv_content = src_file.read()
-                with open(output_file, "w", encoding="utf-8") as dest_file:
-                    dest_file.write(tsv_content)
-                print(f"Successfully wrote TSV file via fallback: {output_file}")
-
         except Exception as e:
-            print(f"Error writing DataFrame to TSV file '{output_file}': {str(e)}")
+            print(f"Error writing DataFrame to TSV file '{local_path}': {str(e)}")
             return False
+        config._review_tsv_pending = (local_path, output_file)
+        config._review_tsv_unflushed = getattr(config, "_review_tsv_unflushed", 0) + 1
+        if config._review_tsv_unflushed >= _REVIEW_TSV_FLUSH_EVERY:
+            flush_review_tsv(config)
 
         print("Export completed successfully...")
         return output_file
@@ -3761,141 +3790,149 @@ def generate_and_persist_metadata(config: Any) -> None:
         prefetch_customer_overrides(spark, config.catalog_name, config.schema_name)
 
     skipped_tables = []
+    # Pin the review-file timestamp once per run (it was set lazily on first export).
+    if not getattr(config, "log_timestamp", None):
+        config.log_timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
 
-    for table in config.table_names:
-        log_dict = {}
-        try:
-            logger.info(f"[generate_and_persist_metadata] Processing table {table}...")
-
-            # Attempt to claim table for concurrent task safety
-            if config.control_table and not claim_table(table, config):
-                logger.info(
-                    f"[generate_and_persist_metadata] Skipping {table} - claimed by another task"
-                )
-                skipped_tables.append(table)
-                continue
-
-            if not table_exists_uc(spark, table):
-                msg = f"Table {table} does not exist. Deleting from control table and skipping..."
-                logger.warning(f"[generate_and_persist_metadata] {msg}")
-                mark_as_deleted(table, config)
-                log_dict = {
-                    "full_table_name": table,
-                    "status": "Table does not exist",
-                    "user": sanitize_user_identifier(config.current_user),
-                    "mode": config.mode,
-                    "apply_ddl": config.apply_ddl,
-                    "_updated_at": str(datetime.now()),
-                }
-            else:
-                df = process_and_add_ddl(config, table)
-
-                if not df or (
-                    isinstance(df, dict) and "_skip_reason" in df and len(df) == 1
-                ):
-                    skip_reason = (
-                        df.get("_skip_reason", "unknown")
-                        if isinstance(df, dict)
-                        else "unknown"
-                    )
-                    status = f"Skipped - {skip_reason}"
-                    logger.warning(
-                        "[generate_and_persist_metadata] %s skipped: %s",
-                        table,
-                        skip_reason,
-                    )
-                else:
-                    logger.info(
-                        f"[generate_and_persist_metadata] Generating and persisting ddl for {table}..."
-                    )
-                    create_and_persist_ddl(df, config, table)
-                    if config.apply_ddl or config.apply_tags:
-                        status = "Table processed"
-                    else:
-                        status = "Table processed (DDL not applied - review mode)"
-
-                if df and (config.apply_ddl or config.apply_tags) and "ddl_results" in df:
-                    ddl_results = df["ddl_results"]
-                    if ddl_results.get("failed_count", 0) > 0:
-                        missing_tags = ddl_results.get("missing_tags", [])
-                        if missing_tags:
-                            status = f"Partial success - Missing governance tags: {', '.join(missing_tags)}"
-                        else:
-                            status = f"Partial success - {ddl_results['failed_count']} DDL statements failed"
-
-                log_dict = {
-                    "full_table_name": table,
-                    "status": status,
-                    "user": sanitize_user_identifier(config.current_user),
-                    "mode": config.mode,
-                    "apply_ddl": config.apply_ddl,
-                    "_updated_at": str(datetime.now()),
-                }
-
-                # Mark table as completed in control table
-                if config.control_table:
-                    mark_table_completed(table, config)
-
-        except TableProcessingError as tpe:
-            logger.error(
-                f"[generate_and_persist_metadata] TableProcessingError for {table}: {tpe}"
-            )
-            log_dict = {
-                "full_table_name": table,
-                "status": f"Processing failed: {tpe}",
-                "user": sanitize_user_identifier(config.current_user),
-                "mode": config.mode,
-                "apply_ddl": config.apply_ddl,
-                "_updated_at": str(datetime.now()),
-            }
-            if config.control_table:
-                try:
-                    mark_table_failed(table, config, str(tpe))
-                except Exception as ct_err:
-                    logger.warning(
-                        "Could not update control table for %s: %s", table, ct_err
-                    )
-
-        except Exception as e:
-            concise_error = extract_concise_error(e)
-            logger.error(
-                "[generate_and_persist_metadata] Error for %s: %s", table, concise_error
-            )
-
-            log_dict = {
-                "full_table_name": table,
-                "status": f"Processing failed: {concise_error}",
-                "user": sanitize_user_identifier(config.current_user),
-                "mode": config.mode,
-                "apply_ddl": config.apply_ddl,
-                "_updated_at": str(datetime.now()),
-            }
-            if config.control_table:
-                try:
-                    mark_table_failed(table, config, concise_error)
-                except Exception as ct_err:
-                    logger.warning(
-                        "Could not update control table for %s: %s", table, ct_err
-                    )
-
-        finally:
+    try:
+        for table in config.table_names:
+            log_dict = {}
             try:
-                logger.debug("Writing to log table...")
-                write_to_log_table(
-                    log_dict,
-                    f"{config.catalog_name}.{config.schema_name}.table_processing_log",
-                )
-                logger.info(
-                    "[generate_and_persist_metadata] Log written for table %s.", table
-                )
-            except Exception as log_err:
-                concise_log_err = extract_concise_error(log_err)
+                logger.info(f"[generate_and_persist_metadata] Processing table {table}...")
+
+                # Attempt to claim table for concurrent task safety
+                if config.control_table and not claim_table(table, config):
+                    logger.info(
+                        f"[generate_and_persist_metadata] Skipping {table} - claimed by another task"
+                    )
+                    skipped_tables.append(table)
+                    continue
+
+                if not table_exists_uc(spark, table):
+                    msg = f"Table {table} does not exist. Deleting from control table and skipping..."
+                    logger.warning(f"[generate_and_persist_metadata] {msg}")
+                    mark_as_deleted(table, config)
+                    log_dict = {
+                        "full_table_name": table,
+                        "status": "Table does not exist",
+                        "user": sanitize_user_identifier(config.current_user),
+                        "mode": config.mode,
+                        "apply_ddl": config.apply_ddl,
+                        "_updated_at": str(datetime.now()),
+                    }
+                else:
+                    df = process_and_add_ddl(config, table)
+
+                    if not df or (
+                        isinstance(df, dict) and "_skip_reason" in df and len(df) == 1
+                    ):
+                        skip_reason = (
+                            df.get("_skip_reason", "unknown")
+                            if isinstance(df, dict)
+                            else "unknown"
+                        )
+                        status = f"Skipped - {skip_reason}"
+                        logger.warning(
+                            "[generate_and_persist_metadata] %s skipped: %s",
+                            table,
+                            skip_reason,
+                        )
+                    else:
+                        logger.info(
+                            f"[generate_and_persist_metadata] Generating and persisting ddl for {table}..."
+                        )
+                        create_and_persist_ddl(df, config, table)
+                        if config.apply_ddl or config.apply_tags:
+                            status = "Table processed"
+                        else:
+                            status = "Table processed (DDL not applied - review mode)"
+
+                    if df and (config.apply_ddl or config.apply_tags) and "ddl_results" in df:
+                        ddl_results = df["ddl_results"]
+                        if ddl_results.get("failed_count", 0) > 0:
+                            missing_tags = ddl_results.get("missing_tags", [])
+                            if missing_tags:
+                                status = f"Partial success - Missing governance tags: {', '.join(missing_tags)}"
+                            else:
+                                status = f"Partial success - {ddl_results['failed_count']} DDL statements failed"
+
+                    log_dict = {
+                        "full_table_name": table,
+                        "status": status,
+                        "user": sanitize_user_identifier(config.current_user),
+                        "mode": config.mode,
+                        "apply_ddl": config.apply_ddl,
+                        "_updated_at": str(datetime.now()),
+                    }
+
+                    # Mark table as completed in control table
+                    if config.control_table:
+                        mark_table_completed(table, config)
+
+            except TableProcessingError as tpe:
                 logger.error(
-                    "[generate_and_persist_metadata] Failed to write log for %s: %s",
-                    table,
-                    concise_log_err,
+                    f"[generate_and_persist_metadata] TableProcessingError for {table}: {tpe}"
                 )
-            logger.info("Finished processing table %s.", table)
+                log_dict = {
+                    "full_table_name": table,
+                    "status": f"Processing failed: {tpe}",
+                    "user": sanitize_user_identifier(config.current_user),
+                    "mode": config.mode,
+                    "apply_ddl": config.apply_ddl,
+                    "_updated_at": str(datetime.now()),
+                }
+                if config.control_table:
+                    try:
+                        mark_table_failed(table, config, str(tpe))
+                    except Exception as ct_err:
+                        logger.warning(
+                            "Could not update control table for %s: %s", table, ct_err
+                        )
+
+            except Exception as e:
+                concise_error = extract_concise_error(e)
+                logger.error(
+                    "[generate_and_persist_metadata] Error for %s: %s", table, concise_error
+                )
+
+                log_dict = {
+                    "full_table_name": table,
+                    "status": f"Processing failed: {concise_error}",
+                    "user": sanitize_user_identifier(config.current_user),
+                    "mode": config.mode,
+                    "apply_ddl": config.apply_ddl,
+                    "_updated_at": str(datetime.now()),
+                }
+                if config.control_table:
+                    try:
+                        mark_table_failed(table, config, concise_error)
+                    except Exception as ct_err:
+                        logger.warning(
+                            "Could not update control table for %s: %s", table, ct_err
+                        )
+
+            finally:
+                try:
+                    logger.debug("Writing to log table...")
+                    write_to_log_table(
+                        log_dict,
+                        f"{config.catalog_name}.{config.schema_name}.table_processing_log",
+                    )
+                    logger.info(
+                        "[generate_and_persist_metadata] Log written for table %s.", table
+                    )
+                except Exception as log_err:
+                    concise_log_err = extract_concise_error(log_err)
+                    logger.error(
+                        "[generate_and_persist_metadata] Failed to write log for %s: %s",
+                        table,
+                        concise_log_err,
+                    )
+                logger.info("Finished processing table %s.", table)
+    finally:
+        # Upload whatever review-TSV rows are still local, including after a failure.
+        if getattr(config, "reviewable_output_format", "tsv") == "tsv":
+            flush_review_tsv(config)
 
     # Log summary of skipped tables for concurrent task visibility
     if skipped_tables:
