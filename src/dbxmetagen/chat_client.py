@@ -211,7 +211,7 @@ def invoke_structured(
         print(
             f"[structured_output] with_structured_output failed for {endpoint} "
             f"({type(exc).__name__}), falling back to JSON parsing"
-            + (" (tool calling unsupported; JSON mode for the rest of this run)"
+            + (" (tool calling unsupported; JSON mode for this endpoint from now on)"
                if entry["json_only"] else "")
         )
     msgs = _append_json_instruction(messages, response_model)

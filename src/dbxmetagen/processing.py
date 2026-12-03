@@ -459,13 +459,21 @@ def sample_df(
     return filtered_df.limit(sample_size)
 
 
-# Pool of candidate rows pulled to the driver once per table. Capped by a cell
-# budget so very wide tables don't pull sample_size*100 full-width rows.
-_SAMPLE_POOL_CELL_BUDGET = 200_000
+# Pool of candidate rows pulled to the driver once per table. The pool only has
+# to hold enough rows for every chunk to find sample_size mostly-non-null rows,
+# so it is sample_size*20 rows, capped by a cell budget for wide tables (strings
+# are also length-capped in Spark first). With cell truncation disabled, cells
+# are unbounded, so the pool stays minimal.
+_SAMPLE_POOL_CELL_BUDGET = 50_000
+_SAMPLE_POOL_FACTOR = 20
 
 
-def _sample_pool_rows(sample_size: int, ncols: int) -> int:
-    return min(sample_size * 100, max(sample_size * 5, _SAMPLE_POOL_CELL_BUDGET // max(ncols, 1)))
+def _sample_pool_rows(sample_size: int, ncols: int, cells_capped: bool = True) -> int:
+    floor = sample_size * 5
+    if not cells_capped:
+        return floor
+    return min(sample_size * _SAMPLE_POOL_FACTOR,
+               max(floor, _SAMPLE_POOL_CELL_BUDGET // max(ncols, 1)))
 
 
 def _cap_string_columns(df: DataFrame, char_cap: int) -> DataFrame:
@@ -521,18 +529,28 @@ def sample_table_pdf(
     if sample_size <= 0:
         return pd.DataFrame(columns=columns)
 
-    if getattr(config, "limit_prompt_based_on_cell_len", False):
+    cells_capped = bool(getattr(config, "limit_prompt_based_on_cell_len", False))
+    if cells_capped:
         word_limit = int(getattr(config, "word_limit_per_cell", 100))
-        df = _cap_string_columns(df, 4 * word_limit * 10)
+        # 2x the prompt's own char limit: enough headroom that the later word
+        # truncation sees the same leading words.
+        df = _cap_string_columns(df, 2 * word_limit * 10)
 
     if getattr(config, "federation_mode", False) or nrows < sample_size:
         return _collect_object_pdf(df.limit(sample_size), columns)
 
-    pool_rows = _sample_pool_rows(sample_size, len(columns))
-    fraction = determine_sampling_ratio(nrows, sample_size * 100)
-    pool = _collect_object_pdf(
-        df.sample(withReplacement=False, fraction=fraction).limit(pool_rows), columns
-    )
+    pool_rows = _sample_pool_rows(sample_size, len(columns), cells_capped)
+    # Size the Bernoulli fraction to the pool (with 20% headroom) so the sample is
+    # spread over the whole table and limit() only trims the overflow, rather than
+    # keeping just the first partitions of a much larger sample.
+    fraction = determine_sampling_ratio(nrows, int(pool_rows * 1.2))
+    try:
+        pool = _collect_object_pdf(
+            df.sample(withReplacement=False, fraction=fraction).limit(pool_rows), columns
+        )
+    except Exception as e:  # noqa: BLE001 -- mirror old sample_df fallback
+        logger.warning("Sample pool collect failed (%s); falling back to first rows", e)
+        return _collect_object_pdf(df.limit(sample_size), columns)
     if len(pool) < sample_size:
         # Random sample came back short (small table / unlucky draw): mirror the
         # old fallback of taking the first rows.
@@ -556,7 +574,9 @@ def select_chunk_rows(
     if sample_size <= 0:
         return sub.head(0).copy()
     threshold = max(1, len(chunk_columns) // 2)
-    filtered = sub[sub.isna().sum(axis=1) < threshold]
+    # Count only real nulls (None), like Spark isNull(): a NaN double is a value.
+    null_counts = sub.apply(lambda c: c.map(lambda v: v is None)).sum(axis=1)
+    filtered = sub[null_counts < threshold]
     if len(filtered) < sample_size:
         if len(sub) > sample_size:
             logger.warning(

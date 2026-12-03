@@ -64,6 +64,14 @@ def is_retryable(exc) -> bool:
             return False
     except Exception:  # noqa: BLE001 -- classification must never raise
         pass
+    # Response validation failures are per-response; their message embeds the
+    # LLM's output, which must not be matched against the markers below.
+    try:
+        from pydantic import ValidationError
+        if isinstance(exc, ValidationError):
+            return True
+    except ImportError:
+        pass
     if is_rate_limited(exc):
         return True
     code = _status_code(exc)

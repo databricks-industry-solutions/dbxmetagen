@@ -536,16 +536,41 @@ class TestSamplePool(_ProcessingStubs):
              patch.object(pm, "determine_sampling_ratio", return_value=0.1):
             pm.sample_table_pdf(df, 1000, cfg)
         assert expr_.call_count == 1
-        assert "substring(`a`, 1, 8000)" in expr_.call_args[0][0]
+        assert "substring(`a`, 1, 4000)" in expr_.call_args[0][0]
 
     @pytest.mark.parametrize("sample_size,ncols,expected", [
-        (5, 10, 500),          # sample_size*100 wins for normal tables
-        (50, 25, 5000),
-        (50, 500, 400),        # cell budget: 200k / 500 cols
+        (5, 10, 100),          # sample_size*20 for normal tables
+        (50, 25, 1000),
+        (50, 100, 500),        # cell budget: 50k / 100 cols
         (50, 5000, 250),       # floor of sample_size*5
     ])
     def test_pool_size_bounded_by_cell_budget(self, sample_size, ncols, expected):
         assert self.pm._sample_pool_rows(sample_size, ncols) == expected
+
+    def test_uncapped_cells_use_minimal_pool(self):
+        assert self.pm._sample_pool_rows(50, 10, cells_capped=False) == 250
+
+    def test_fraction_sized_to_pool_not_larger(self):
+        import pandas as pd
+
+        pm = self.pm
+        df = self._df(["a"], pd.DataFrame({"a": [str(i) for i in range(40)]}))
+        cfg = _cfg(sample_size=5, limit_prompt_based_on_cell_len=True)
+        with patch.object(pm, "determine_sampling_ratio", return_value=0.5) as ratio:
+            pm.sample_table_pdf(df, 1_000_000, cfg)
+        assert ratio.call_args[0] == (1_000_000, 120)   # pool 100 rows * 1.2
+
+    def test_collect_failure_falls_back_to_limit(self):
+        import pandas as pd
+
+        pm = self.pm
+        df = self._df(["a"], pd.DataFrame({"a": [str(i) for i in range(40)]}))
+        df.sample.return_value.limit.return_value.collect.side_effect = RuntimeError("x")
+        cfg = _cfg(sample_size=3, limit_prompt_based_on_cell_len=False)
+        with patch.object(pm, "determine_sampling_ratio", return_value=0.5):
+            out = pm.sample_table_pdf(df, 1000, cfg)
+        df.limit.assert_called_once_with(3)
+        assert len(out) == 3
 
     def test_chunk_column_names(self):
         assert self.pm.chunk_column_names(list("abcde"), 2) == [["a", "b"], ["c", "d"], ["e"]]
@@ -561,7 +586,8 @@ class TestSelectChunkRows(_ProcessingStubs):
     def _reference(pool, cols, n):
         sub = pool[cols]
         threshold = max(1, len(cols) // 2)
-        keep = [i for i in range(len(sub)) if sub.iloc[i].isna().sum() < threshold]
+        keep = [i for i in range(len(sub))
+                if sum(v is None for v in sub.iloc[i]) < threshold]
         if len(keep) < n:
             return sub.head(n).reset_index(drop=True)
         return sub.iloc[keep[:n]].reset_index(drop=True)
@@ -573,7 +599,7 @@ class TestSelectChunkRows(_ProcessingStubs):
         rng = np.random.default_rng(7)
         cols = [f"c{i}" for i in range(6)]
         data = {c: [None if rng.random() < 0.45 else f"v{j}" for j in range(200)] for c in cols}
-        pool = pd.DataFrame(data)
+        pool = pd.DataFrame(data, dtype=object)
         for chunk in (cols[:2], cols[2:5], cols[5:], cols):
             for n in (1, 5, 50):
                 got = self.pm.select_chunk_rows(pool, chunk, n)
@@ -788,3 +814,23 @@ class TestPoolPreservesValues(_ProcessingStubs):
         assert picked["id"][0] == big and type(picked["id"][0]) is int
         assert str(picked["id"][0]) == str(big)  # no "1.15e18" / ".0" rendering
         assert pdf["id"][1] is None
+
+
+class TestReviewFollowups(_ProcessingStubs):
+    def test_nan_is_a_value_not_a_null(self):
+        import pandas as pd
+
+        pool = pd.DataFrame({"x": [float("nan")] * 6, "y": [float("nan")] * 6}, dtype=object)
+        got = self.pm.select_chunk_rows(pool, ["x", "y"], 3)
+        assert len(got) == 3  # all rows qualify; NaN doubles aren't nulls
+
+    def test_validation_error_retryable_even_if_output_mentions_markers(self):
+        from pydantic import BaseModel, ValidationError
+        from dbxmetagen.error_handling import is_retryable
+
+        class M(BaseModel):
+            n: int
+
+        with pytest.raises(ValidationError) as ei:
+            M(n="this table does not exist, unauthorized")
+        assert is_retryable(ei.value)
