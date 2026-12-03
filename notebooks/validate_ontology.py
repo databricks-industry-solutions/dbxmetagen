@@ -17,11 +17,13 @@ dbutils.widgets.text("schema_name", "", "Schema Name")
 dbutils.widgets.text("validate_columns", "false", "Validate Column Entities (true/false)")
 dbutils.widgets.text("force_revalidate", "false", "Force Re-validate All (true/false)")
 dbutils.widgets.text("table_names", "", "Table Names (comma-separated, empty for all)")
+dbutils.widgets.text("ontology_bundle", "", "Ontology Bundle ('none' skips validation)")
 
 catalog_name = dbutils.widgets.get("catalog_name")
 schema_name = dbutils.widgets.get("schema_name")
 validate_columns = str(dbutils.widgets.get("validate_columns")).strip().lower() == "true"
 force_revalidate = str(dbutils.widgets.get("force_revalidate")).strip().lower() == "true"
+ontology_bundle = dbutils.widgets.get("ontology_bundle").strip()
 
 print(f"Catalog: {catalog_name}")
 print(f"Schema: {schema_name}")
@@ -32,6 +34,12 @@ print(f"Force revalidate: {force_revalidate}")
 
 import sys
 sys.path.append("../src")  # For git-clone or DAB deployment; pip-installed package works without this
+
+from dbxmetagen.ontology_resolve import is_ontology_disabled
+
+if is_ontology_disabled(ontology_bundle):
+    print(f"Ontology disabled (ontology_bundle='{ontology_bundle}'): skipping.")
+    dbutils.notebook.exit("skipped: ontology disabled")
 
 from dbxmetagen.ontology_validator import validate_ontology
 from dbxmetagen.table_filter import parse_table_names

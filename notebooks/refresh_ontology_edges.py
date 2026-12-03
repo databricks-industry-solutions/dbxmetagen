@@ -44,6 +44,12 @@ import sys
 
 sys.path.append("../src")
 
+from dbxmetagen.ontology_resolve import is_ontology_disabled
+
+if is_ontology_disabled(ontology_bundle):
+    print(f"Ontology disabled (ontology_bundle='{ontology_bundle}'): skipping.")
+    dbutils.notebook.exit("skipped: ontology disabled")
+
 from dbxmetagen.ontology import refresh_ontology_relationships, resolve_bundle_path
 from dbxmetagen.table_filter import parse_table_names
 

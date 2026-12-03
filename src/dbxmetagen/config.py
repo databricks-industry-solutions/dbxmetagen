@@ -361,7 +361,8 @@ class MetadataConfig:
         # Warn when both standalone domain config and ontology bundle are set
         _dcp = getattr(self, "domain_config_path", None)
         _ob = getattr(self, "ontology_bundle", None)
-        if _dcp and _ob:
+        from dbxmetagen.ontology_resolve import is_ontology_disabled
+        if _dcp and _ob and not is_ontology_disabled(_ob):
             print(
                 f"[config] Both domain_config_path='{_dcp}' and ontology_bundle='{_ob}' are set. "
                 f"Domain prediction will use the standalone file; ontology will use the bundle. "

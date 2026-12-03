@@ -22,7 +22,7 @@ dbutils.widgets.text("endpoint_name", "dbxmetagen-vs", "VS Endpoint Name")
 
 catalog_name = dbutils.widgets.get("catalog_name")
 schema_name = dbutils.widgets.get("schema_name")
-ontology_bundle = dbutils.widgets.get("ontology_bundle")
+ontology_bundle = dbutils.widgets.get("ontology_bundle").strip() or "general"
 endpoint_name = dbutils.widgets.get("endpoint_name")
 
 if not catalog_name or not schema_name:
@@ -35,6 +35,12 @@ print(f"Bundle: {ontology_bundle}, Endpoint: {endpoint_name}")
 
 import sys
 sys.path.append("../src")
+
+from dbxmetagen.ontology_resolve import is_ontology_disabled
+
+if is_ontology_disabled(ontology_bundle):
+    print(f"Ontology disabled (ontology_bundle='{ontology_bundle}'): skipping.")
+    dbutils.notebook.exit("skipped: ontology disabled")
 
 # Resolve bundle YAML: curated configurations/ first, then the UC Volume where
 # the app persists imported bundles (e.g. my_ontology.yaml).

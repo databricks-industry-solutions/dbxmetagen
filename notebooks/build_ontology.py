@@ -77,6 +77,21 @@ table_names = parse_table_names(table_names_raw) or None
 
 _check_federation_guard(spark, catalog_name, schema_name, table_names, federation_mode)
 
+from dbxmetagen.ontology_resolve import is_ontology_disabled
+
+if is_ontology_disabled(ontology_bundle):
+    if sweep_stale_entities and not incremental:
+        from dbxmetagen.ontology import cleanup_disabled_ontology
+
+        cleanup = cleanup_disabled_ontology(spark, catalog_name, schema_name, table_names)
+        print(f"Ontology disabled: cleanup ran: {cleanup}")
+        dbutils.notebook.exit(f"skipped: ontology disabled (cleanup ran: {cleanup})")
+    print(
+        f"Ontology disabled (ontology_bundle='{ontology_bundle}'): skipping. Existing ontology rows "
+        "are left in place; run non-incremental with sweep_stale_entities=true to remove them."
+    )
+    dbutils.notebook.exit("skipped: ontology disabled")
+
 effective_config = config_path
 if ontology_bundle:
     effective_config = resolve_bundle_path(ontology_bundle, catalog_name, schema_name)

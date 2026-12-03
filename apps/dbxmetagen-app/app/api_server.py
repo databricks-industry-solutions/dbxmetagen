@@ -27,6 +27,7 @@ from databricks.sdk.service.sql import StatementParameterListItem
 from db import pg_execute, get_engine, pg_configured
 from kpi_logic import find_similar_kpi, reduce_kpi_validation, resolve_kpi_target
 from dbxmetagen.ddl_bundle_utils import rewrite_ddl_catalog_schema as _rewrite_ddl_catalog_schema, dq_grade as _dq_grade
+from dbxmetagen.ontology_resolve import is_ontology_disabled, is_reserved_bundle_name
 # FK-vs-join-key constants: dependency-free, shared with the Spark library so the
 # discriminator value / SQL predicate cannot drift between the two DDL gates.
 from dbxmetagen.fk_constants import (
@@ -1484,7 +1485,11 @@ def run_job(req: JobRunRequest):
         params["ontology_bundle"] = req.ontology_bundle
         # ontology_bundle may legitimately be a path (handled job-side); only probe the
         # Volume for plain bundle keys.
-        if _is_safe_bundle_key(req.ontology_bundle) and _load_bundle_from_volume(req.ontology_bundle) is not None:
+        if (
+            not is_ontology_disabled(req.ontology_bundle)
+            and _is_safe_bundle_key(req.ontology_bundle)
+            and _load_bundle_from_volume(req.ontology_bundle) is not None
+        ):
             params["ontology_config_path"] = f"{_volume_bundle_prefix()}/{req.ontology_bundle}.yaml"
     if req.domain_config:
         params["domain_config_path"] = _resolve_domain_config_path(req.domain_config)
@@ -3298,8 +3303,12 @@ def get_discovery_diff(
 
 @app.get("/api/ontology/entities")
 def get_ontology_entities(limit: int = 200):
-    q = f"SELECT * FROM {fq('ontology_entities')} ORDER BY confidence DESC LIMIT {limit}"
-    return execute_sql(q)
+    q = f"SELECT * FROM {fq('ontology_entities')} ORDER BY confidence DESC LIMIT {min(int(limit), 2000)}"
+    try:
+        return execute_sql(q)
+    except Exception:
+        # Missing table (e.g. an output schema that runs with ontology_bundle='none').
+        return []
 
 
 @app.get("/api/ontology/relationships")
@@ -3347,7 +3356,11 @@ def get_ontology_summary():
         FROM {fq('ontology_entities')}
         GROUP BY entity_type ORDER BY count DESC
     """
-    return execute_sql(q)
+    try:
+        return execute_sql(q)
+    except Exception:
+        # Missing table (e.g. an output schema that runs with ontology_bundle='none').
+        return []
 
 
 @app.get("/api/ontology/turtle")
@@ -3973,6 +3986,10 @@ def _check_bundle_key(bundle_key: str) -> str:
     """
     if not _is_safe_bundle_key(bundle_key):
         raise HTTPException(400, detail=f"Invalid bundle name: {bundle_key!r}")
+    if is_reserved_bundle_name(bundle_key):
+        raise HTTPException(
+            400, detail=f"'{bundle_key}' is reserved (it turns the ontology off) and can't be a bundle name"
+        )
     return bundle_key
 
 

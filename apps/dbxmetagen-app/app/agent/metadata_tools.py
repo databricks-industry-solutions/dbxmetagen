@@ -257,35 +257,43 @@ def get_table_summary(table_name: str) -> str:
     t0 = _log_tool("get_table_summary")
     short = table_name.split(".")[-1]
     fq = f"{CATALOG}.{SCHEMA}."
-    query = f"""
-        WITH tbl AS (
+    ctes = [
+        f"""tbl AS (
             SELECT table_name, comment, domain, subdomain, has_pii, has_phi, row_count
             FROM {fq}table_knowledge_base WHERE table_name LIKE '%{short}%' LIMIT 1
-        ),
-        cols AS (
+        )""",
+        f"""cols AS (
             SELECT column_name, data_type, comment, classification
             FROM {fq}column_knowledge_base WHERE table_name LIKE '%{short}%' LIMIT 30
-        ),
-        fks AS (
+        )""",
+        f"""fks AS (
             SELECT src_table, src_column, dst_table, dst_column, ROUND(final_confidence, 2) AS confidence
             FROM {fq}fk_predictions
             WHERE (src_table LIKE '%{short}%' OR dst_table LIKE '%{short}%') AND final_confidence >= 0.5
-        ),
-        ents AS (
+        )""",
+    ]
+    selects = [
+        "SELECT 'table' AS _section, TO_JSON(STRUCT(*)) AS _data FROM tbl",
+        "SELECT 'column', TO_JSON(STRUCT(*)) FROM cols",
+        "SELECT 'fk', TO_JSON(STRUCT(*)) FROM fks",
+    ]
+    ent_cte = f"""ents AS (
             SELECT entity_type, entity_name, confidence, entity_uri, source_ontology
             FROM {fq}ontology_entities
             WHERE EXISTS(source_tables, t -> t LIKE '%{short}%')
-        )
-        SELECT 'table' AS _section, TO_JSON(STRUCT(*)) AS _data FROM tbl
-        UNION ALL
-        SELECT 'column', TO_JSON(STRUCT(*)) FROM cols
-        UNION ALL
-        SELECT 'fk', TO_JSON(STRUCT(*)) FROM fks
-        UNION ALL
-        SELECT 'ontology', TO_JSON(STRUCT(*)) FROM ents
-    """
+        )"""
+    ent_select = "SELECT 'ontology', TO_JSON(STRUCT(*)) FROM ents"
+
+    def _build(with_ontology: bool) -> str:
+        c = ctes + ([ent_cte] if with_ontology else [])
+        q = selects + ([ent_select] if with_ontology else [])
+        return "WITH " + ",\n        ".join(c) + "\n        " + "\n        UNION ALL\n        ".join(q)
+
     try:
-        result = _execute_query(query)
+        result = _execute_query(_build(True))
+        if not result.get("success", True) and "ontology_entities" in str(result.get("error", "")):
+            # No ontology in this output schema (ontology_bundle='none'): keep the other sections.
+            result = _execute_query(_build(False))
         sections: dict = {"table": [], "columns": [], "foreign_keys": [], "ontology_entities": []}
         for row in result.get("rows", []):
             sec = row.get("_section", "")

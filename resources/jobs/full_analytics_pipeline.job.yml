@@ -305,6 +305,7 @@ resources:
               catalog_name: "{{job.parameters.catalog_name}}"
               schema_name: "{{job.parameters.schema_name}}"
               table_names: "{{job.parameters.table_names}}"
+              ontology_bundle: "{{job.parameters.ontology_bundle}}"
           libraries:
             - whl: ../../dist/*.whl
 
@@ -335,6 +336,7 @@ resources:
               table_names: "{{job.parameters.table_names}}"
               federation_mode: "{{job.parameters.federation_mode}}"
               skip_ai_for_declared_fk: "{{job.parameters.skip_ai_for_declared_fk}}"
+              ontology_bundle: "{{job.parameters.ontology_bundle}}"
           libraries:
             - whl: ../../dist/*.whl
 
