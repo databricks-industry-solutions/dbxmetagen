@@ -52,6 +52,16 @@ _DETAILED_NODATA_RETAIL_EXAMPLE = """{"table": "Daily retail transaction records
 _DETAILED_NODATA_HEALTHCARE_EXAMPLE = """{"table": "Clinical laboratory test results for patients, combining patient identifiers with test metadata, numeric results, reference ranges, and ordering physician information. Located in healthcare.clinical schema indicating protected health information requiring appropriate access controls. The table structure supports multiple test types per patient over time, with reference ranges for result interpretation. Grain is one row per individual lab test result, with a many-to-one relationship to patients and ordering physicians.", "columns": ["patient_mrn", "test_date", "test_code", "result_value", "ref_range_low", "ref_range_high", "abnormal_flag", "ordering_physician"], "column_contents": ["Medical Record Number serving as the patient identifier. Consistent 14-character format with high cardinality and no nulls, indicating strong data quality. Format suggests year-based record numbering useful for cohort vintage identification. As a patient identifier this is protected health information and should be handled with row-level security or column masking.", "Date when the laboratory test was performed. Fully populated with a distinct count suggesting approximately daily testing activity over roughly a year. Consistent length indicates standard date format. Patterns show clustering of tests on same dates, typical for batch processing of lab orders. Primary temporal dimension for trend analysis.", "Standardized laboratory test code identifier for common clinical tests including glucose, hemoglobin A1C, and cholesterol measurements. Moderate number of distinct test types with variable length accommodating different coding standards. No nulls indicates required field. Primary grouping dimension for test-type analytics and reference range lookups.", "Numeric test result stored as string to accommodate diverse result formats across test types including qualitative results. High cardinality appropriate for continuous measurements. Contains a very small number of nulls which likely represent pending, cancelled, or failed tests. Variable length suggests accommodation of text qualifiers or complex results. Consumers should cast to numeric types with null handling for quantitative analysis.", "Lower bound of the normal reference range for test interpretation. A small fraction of nulls correlate with tests lacking established reference ranges. Moderate distinct count indicates ranges vary by test type and possibly demographics. Paired with upper bound for automated normal/abnormal classification.", "Upper bound of the normal reference range. Mirrors the null pattern of the lower bound, confirming paired values. Consistent formatting with lower bound. Quality checks should verify upper bound is always greater than or equal to lower bound.", "Result interpretation flag indicating whether values fall outside normal parameters. Single-character format with metadata indicating 4 distinct values (likely High, Low, Normal, Critical). Max length of 2 suggests occasional two-character codes. Zero nulls indicates required derived field for clinical decision support.", "Name of the physician who ordered the laboratory test. Very few nulls suggesting some tests may be ordered by non-physician providers or automated protocols. Relatively low cardinality given patient volume indicates a small practice or specialized facility. Consider joining to a physician dimension for NPI-based analytics rather than relying on string matching."]}"""
 
 
+def _as_pandas(df) -> pd.DataFrame:
+    """Prompt input as pandas: chunk samples arrive pre-collected (pandas) from the
+    table-level sample pool; a Spark DataFrame is still accepted and collected here.
+    Returns a copy because cell truncation mutates columns in place.
+    """
+    if isinstance(df, pd.DataFrame):
+        return df.copy()
+    return df.toPandas()
+
+
 class TableContext:
     """Per-table memo for metadata that is the same for every column chunk.
 
@@ -902,7 +912,7 @@ class CommentPrompt(Prompt):
     """
 
     def convert_to_comment_input(self) -> Dict[str, Any]:
-        pandas_df = self.df.toPandas()
+        pandas_df = _as_pandas(self.df)
         if self.config.limit_prompt_based_on_cell_len:
             truncated_pandas_df = self.calculate_cell_length(pandas_df)
         else:
@@ -1001,7 +1011,7 @@ class PIPrompt(Prompt):
     """
 
     def convert_to_comment_input(self) -> Dict[str, Any]:
-        pandas_df = self.df.toPandas()
+        pandas_df = _as_pandas(self.df)
         if self.config.limit_prompt_based_on_cell_len:
             truncated_pandas_df = self.calculate_cell_length(pandas_df)
         else:
@@ -1160,7 +1170,7 @@ class CommentNoDataPrompt(Prompt):
         Returns:
             Dict[str, Any]: Dictionary containing table and column contents.
         """
-        pandas_df = self.df.toPandas()
+        pandas_df = _as_pandas(self.df)
         if self.config.limit_prompt_based_on_cell_len:
             truncated_pandas_df = self.calculate_cell_length(pandas_df)
         else:
@@ -1261,7 +1271,7 @@ class DomainPrompt(Prompt):
         Convert DataFrame to a dictionary format for domain classification.
         Includes table name, column names, and sample data.
         """
-        pandas_df = self.df.toPandas()
+        pandas_df = _as_pandas(self.df)
         if self.config.limit_prompt_based_on_cell_len:
             truncated_pandas_df = self.calculate_cell_length(pandas_df)
         else:

@@ -295,14 +295,12 @@ class TestGeneratorReusedAcrossChunks(_ProcessingStubs):
         df = MagicMock()
         df.columns = ["a", "b", "c", "d", "e", "f"]
         df.count.return_value = 100
-        chunks = [MagicMock(columns=["a", "b"]), MagicMock(columns=["c", "d"]),
-                  MagicMock(columns=["e", "f"])]
         generator = MagicMock()
-        generator.get_responses.return_value = (MagicMock(), None)
+        generator.get_responses.side_effect = lambda *a, **k: (MagicMock(), None)
         with patch.object(pm, "_is_metric_view", return_value=False), \
              patch.object(pm, "read_table_with_type_conversion", return_value=df), \
-             patch.object(pm, "chunk_df", return_value=chunks), \
-             patch.object(pm, "sample_df", side_effect=lambda c, *a, **k: c), \
+             patch.object(pm, "sample_table_pdf", return_value=MagicMock()) as pool, \
+             patch.object(pm, "select_chunk_rows", return_value=MagicMock()), \
              patch.object(pm, "PromptFactory") as PF, \
              patch.object(pm, "check_token_length_against_num_words"), \
              patch.object(pm, "MetadataGeneratorFactory") as MGF:
@@ -312,6 +310,13 @@ class TestGeneratorReusedAcrossChunks(_ProcessingStubs):
         assert len(out) == 3
         assert MGF.create_generator.call_count == 1
         assert generator.get_responses.call_count == 3
+        # One sample read for the table, not one per chunk.
+        assert pool.call_count == 1
+        # Responses carry their chunk's real column names.
+        assert [r._source_columns for r in out] == [["a", "b"], ["c", "d"], ["e", "f"]]
+        # All chunk prompts share one TableContext.
+        ctxs = {id(c.kwargs["table_context"]) for c in PF.create_prompt.call_args_list}
+        assert len(ctxs) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -447,3 +452,156 @@ class TestDfToJson:
             types.SimpleNamespace(json_data='{"a":2}'),
         ]
         assert Prompt.df_to_json(df) == '[{"a":1},{"a":2}]'
+
+
+# ---------------------------------------------------------------------------
+# One sample read per table; per-chunk row selection in pandas
+# ---------------------------------------------------------------------------
+
+
+class TestSamplePool(_ProcessingStubs):
+    def _df(self, columns, pool_pdf):
+        df = MagicMock()
+        df.columns = columns
+        df.dtypes = [(c, "string") for c in columns]
+        df.select.return_value = df
+        df.sample.return_value.limit.return_value.toPandas.return_value = pool_pdf
+        df.limit.return_value.toPandas.return_value = pool_pdf.head(3)
+        return df
+
+    def test_one_collect_for_whole_table(self):
+        import pandas as pd
+
+        pm = self.pm
+        pool = pd.DataFrame({c: [str(i) for i in range(40)] for c in "abcdef"})
+        df = self._df(list("abcdef"), pool)
+        cfg = _cfg(sample_size=5, limit_prompt_based_on_cell_len=False)
+        with patch.object(pm, "determine_sampling_ratio", return_value=0.01):
+            out = pm.sample_table_pdf(df, 1_000_000, cfg)
+        assert df.sample.call_count == 1
+        assert df.sample.return_value.limit.return_value.toPandas.call_count == 1
+        assert list(out.columns) == list("abcdef")
+
+    def test_federation_uses_limit_not_sample(self):
+        import pandas as pd
+
+        pm = self.pm
+        df = self._df(["a"], pd.DataFrame({"a": list("xyz")}))
+        cfg = _cfg(sample_size=3, federation_mode=True, limit_prompt_based_on_cell_len=False)
+        pm.sample_table_pdf(df, 0, cfg)
+        df.sample.assert_not_called()
+        df.limit.assert_called_once_with(3)
+
+    def test_small_table_uses_limit(self):
+        import pandas as pd
+
+        pm = self.pm
+        df = self._df(["a"], pd.DataFrame({"a": list("xy")}))
+        cfg = _cfg(sample_size=5, limit_prompt_based_on_cell_len=False)
+        pm.sample_table_pdf(df, 2, cfg)
+        df.sample.assert_not_called()
+        df.limit.assert_called_once_with(5)
+
+    def test_short_random_pool_falls_back_to_first_rows(self):
+        import pandas as pd
+
+        pm = self.pm
+        df = self._df(["a"], pd.DataFrame({"a": ["x"]}))
+        cfg = _cfg(sample_size=5, limit_prompt_based_on_cell_len=False)
+        with patch.object(pm, "determine_sampling_ratio", return_value=0.001):
+            pm.sample_table_pdf(df, 10_000, cfg)
+        df.limit.assert_called_once_with(5)
+
+    def test_sample_size_zero_runs_no_query(self):
+        pm = self.pm
+        df = MagicMock()
+        df.columns = ["a", "b"]
+        out = pm.sample_table_pdf(df, 100, _cfg(sample_size=0))
+        assert list(out.columns) == ["a", "b"] and len(out) == 0
+        df.sample.assert_not_called()
+        df.limit.assert_not_called()
+
+    def test_string_columns_capped_before_collect(self):
+        import pandas as pd
+
+        pm = self.pm
+        df = self._df(["a"], pd.DataFrame({"a": [str(i) for i in range(40)]}))
+        df.dtypes = [("a", "string"), ("n", "int")]
+        cfg = _cfg(sample_size=5, limit_prompt_based_on_cell_len=True, word_limit_per_cell=200)
+        with patch.object(pm, "expr") as expr_, \
+             patch.object(pm, "determine_sampling_ratio", return_value=0.1):
+            pm.sample_table_pdf(df, 1000, cfg)
+        assert expr_.call_count == 1
+        assert "substring(`a`, 1, 8000)" in expr_.call_args[0][0]
+
+    @pytest.mark.parametrize("sample_size,ncols,expected", [
+        (5, 10, 500),          # sample_size*100 wins for normal tables
+        (50, 25, 5000),
+        (50, 500, 400),        # cell budget: 200k / 500 cols
+        (50, 5000, 250),       # floor of sample_size*5
+    ])
+    def test_pool_size_bounded_by_cell_budget(self, sample_size, ncols, expected):
+        assert self.pm._sample_pool_rows(sample_size, ncols) == expected
+
+    def test_chunk_column_names(self):
+        assert self.pm.chunk_column_names(list("abcde"), 2) == [["a", "b"], ["c", "d"], ["e"]]
+        assert self.pm.chunk_column_names([], 2) == []
+
+
+class TestSelectChunkRows(_ProcessingStubs):
+    """Parity with the old Spark rule: keep rows whose null count over the chunk's
+    columns is below max(1, ncols // 2); if fewer than sample_size remain, take the
+    first rows regardless of nulls."""
+
+    @staticmethod
+    def _reference(pool, cols, n):
+        sub = pool[cols]
+        threshold = max(1, len(cols) // 2)
+        keep = [i for i in range(len(sub)) if sub.iloc[i].isna().sum() < threshold]
+        if len(keep) < n:
+            return sub.head(n).reset_index(drop=True)
+        return sub.iloc[keep[:n]].reset_index(drop=True)
+
+    def test_parity_with_reference_rule(self):
+        import numpy as np
+        import pandas as pd
+
+        rng = np.random.default_rng(7)
+        cols = [f"c{i}" for i in range(6)]
+        data = {c: [None if rng.random() < 0.45 else f"v{j}" for j in range(200)] for c in cols}
+        pool = pd.DataFrame(data)
+        for chunk in (cols[:2], cols[2:5], cols[5:], cols):
+            for n in (1, 5, 50):
+                got = self.pm.select_chunk_rows(pool, chunk, n)
+                pd.testing.assert_frame_equal(got, self._reference(pool, chunk, n))
+
+    def test_falls_back_when_too_many_nulls(self):
+        import pandas as pd
+
+        pool = pd.DataFrame({"a": [None] * 10, "b": [None] * 10})
+        got = self.pm.select_chunk_rows(pool, ["a", "b"], 5)
+        assert len(got) == 5
+
+    def test_only_chunk_columns_returned(self):
+        import pandas as pd
+
+        pool = pd.DataFrame({"a": ["1"] * 8, "b": ["2"] * 8, "c": ["3"] * 8})
+        assert list(self.pm.select_chunk_rows(pool, ["b"], 3).columns) == ["b"]
+
+
+class TestPromptAcceptsPandas:
+    def test_pandas_input_copied_not_collected(self):
+        import pandas as pd
+        from dbxmetagen.prompts import _as_pandas
+
+        pdf = pd.DataFrame({"a": ["x"]})
+        out = _as_pandas(pdf)
+        out["a"] = "changed"
+        assert pdf["a"][0] == "x"
+
+    def test_spark_input_collected(self):
+        from dbxmetagen.prompts import _as_pandas
+
+        sdf = MagicMock()
+        _as_pandas(sdf)
+        sdf.toPandas.assert_called_once()

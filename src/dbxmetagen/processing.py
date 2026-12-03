@@ -197,6 +197,13 @@ def count_df_columns(df: DataFrame) -> int:
     return len(df.columns)
 
 
+def chunk_column_names(columns: List[str], columns_per_call: int = 5) -> List[List[str]]:
+    """Split column names into consecutive groups of ``columns_per_call``."""
+    per_call = max(1, int(columns_per_call))
+    columns = list(columns)
+    return [columns[i:i + per_call] for i in range(0, len(columns), per_call)]
+
+
 def chunk_df(df: DataFrame, columns_per_call: int = 5) -> List[DataFrame]:
     """
     Splits a DataFrame into multiple DataFrames, each containing a specified number of columns.
@@ -450,6 +457,100 @@ def sample_df(
 
     logger.info(f"Filtering {result_rows} result rows down to {sample_size} rows...")
     return filtered_df.limit(sample_size)
+
+
+# Pool of candidate rows pulled to the driver once per table. Capped by a cell
+# budget so very wide tables don't pull sample_size*100 full-width rows.
+_SAMPLE_POOL_CELL_BUDGET = 200_000
+
+
+def _sample_pool_rows(sample_size: int, ncols: int) -> int:
+    return min(sample_size * 100, max(sample_size * 5, _SAMPLE_POOL_CELL_BUDGET // max(ncols, 1)))
+
+
+def _cap_string_columns(df: DataFrame, char_cap: int) -> DataFrame:
+    """Truncate string columns in Spark before collecting, to bound transfer size.
+
+    The prompt applies its own (tighter) word/char truncation later, so a cap well
+    above that limit doesn't change prompt content. Falls back to the untouched
+    DataFrame if the schema can't be read.
+    """
+    try:
+        dtypes = df.dtypes
+    except Exception as e:  # noqa: BLE001 -- truncation is only an optimisation
+        logger.debug("Skipping pre-collect string truncation: %s", e)
+        return df
+    if not any(t == "string" for _, t in dtypes):
+        return df
+    exprs = [
+        expr(f"substring(`{c.replace('`', '``')}`, 1, {int(char_cap)}) AS `{c.replace('`', '``')}`")
+        if t == "string" else col(f"`{c.replace('`', '``')}`")
+        for c, t in dtypes
+    ]
+    return df.select(*exprs)
+
+
+def sample_table_pdf(
+    df: DataFrame, nrows: int, config: MetadataConfig,
+) -> pd.DataFrame:
+    """Pull one pool of sample rows for ALL columns of a table, as pandas.
+
+    Replaces per-chunk Spark sampling: the old path ran a random sample plus a
+    null-filter count() and a toPandas() for every column chunk, each of which
+    re-scanned the source table. This runs a single collect per table; the
+    per-chunk null filtering is then done in pandas by ``select_chunk_rows``.
+
+    Federation mode (and tables smaller than the sample) use LIMIT, as before:
+    ``sample()`` does not push down through JDBC.
+    """
+    sample_size = int(config.sample_size)
+    columns = list(df.columns)
+    if sample_size <= 0:
+        return pd.DataFrame(columns=columns)
+
+    if getattr(config, "limit_prompt_based_on_cell_len", False):
+        word_limit = int(getattr(config, "word_limit_per_cell", 100))
+        df = _cap_string_columns(df, 4 * word_limit * 10)
+
+    if getattr(config, "federation_mode", False) or nrows < sample_size:
+        return df.limit(sample_size).toPandas()
+
+    pool_rows = _sample_pool_rows(sample_size, len(columns))
+    fraction = determine_sampling_ratio(nrows, sample_size * 100)
+    pool = df.sample(withReplacement=False, fraction=fraction).limit(pool_rows).toPandas()
+    if len(pool) < sample_size:
+        # Random sample came back short (small table / unlucky draw): mirror the
+        # old fallback of taking the first rows.
+        logger.warning(
+            "Sample pool has %d rows (< %d); using first rows instead", len(pool), sample_size,
+        )
+        return df.limit(sample_size).toPandas()
+    return pool
+
+
+def select_chunk_rows(
+    pool: pd.DataFrame, chunk_columns: List[str], sample_size: int,
+) -> pd.DataFrame:
+    """Pick up to ``sample_size`` rows for one column chunk from the table pool.
+
+    Same rule as the old per-chunk Spark filter: prefer rows where fewer than
+    half of the chunk's columns are null; if too few qualify, fall back to the
+    first rows regardless of nulls.
+    """
+    sub = pool[list(chunk_columns)]
+    if sample_size <= 0:
+        return sub.head(0).copy()
+    threshold = max(1, len(chunk_columns) // 2)
+    filtered = sub[sub.isna().sum(axis=1) < threshold]
+    if len(filtered) < sample_size:
+        if len(sub) > sample_size:
+            logger.warning(
+                "Not enough non-NULL rows, returning available rows, despite large "
+                "proportion of NULLs. Result rows: %s vs sample size: %s",
+                len(filtered), sample_size,
+            )
+        return sub.head(sample_size).reset_index(drop=True)
+    return filtered.head(sample_size).reset_index(drop=True)
 
 
 def append_table_row(
@@ -2509,16 +2610,15 @@ def get_generated_metadata_data_aware(
         nrows = 0
     else:
         nrows = df.count()
-    chunked_dfs = chunk_df(df, config.columns_per_call)
+    column_chunks = chunk_column_names(df.columns, config.columns_per_call)
+    # One sample read for the whole table; chunks are sliced from it in pandas.
+    pool = sample_table_pdf(df, nrows, config) if column_chunks else None
     chat_response = None
     # Table-level lookups (tags, constraints, comment, KB, ontology, ...) are
     # fetched once and shared by every chunk's prompt.
     table_context = TableContext()
-    for i, chunk in enumerate(chunked_dfs):
-        sampled_chunk = sample_df(
-            chunk, nrows, config.sample_size,
-            federation_mode=getattr(config, "federation_mode", False),
-        )
+    for i, chunk_columns in enumerate(column_chunks):
+        sampled_chunk = select_chunk_rows(pool, chunk_columns, int(config.sample_size))
         prompt = PromptFactory.create_prompt(
             config, sampled_chunk, full_table_name, table_context=table_context
         )
@@ -2545,10 +2645,10 @@ def get_generated_metadata_data_aware(
             prompt_messages, prompt.prompt_content
         )
         # Carry the chunk's REAL column names on the response so append_column_rows() can
-        # resolve LLM descriptions to columns by name (not by position). `chunk` (pre-sampling)
+        # resolve LLM descriptions to columns by name (not by position). `chunk_columns`
         # holds the true column names for this chunk. Never let name-capture break generation.
         try:
-            response._source_columns = list(chunk.columns)
+            response._source_columns = list(chunk_columns)
         except Exception:
             logger.debug("Could not capture source columns for %s chunk %d", full_table_name, i)
         # Store presidio results with the response for PI mode
