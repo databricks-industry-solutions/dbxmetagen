@@ -232,6 +232,57 @@ class TestColumnPropertyBlockGuard:
         assert "ELEMENT_AT(SPLIT(ap.table_a" not in sql
 
 
+class TestOntologyTypedColumnPairs:
+    """Typed pairs relax value-overlap containment, so they must be structural:
+    child column linked to type T -> a PRIMARY table of T (its PK or a T-linked
+    column). Two sibling columns that both reference T (neither table is T's home)
+    must NOT form a typed pair. Same catalog.schema unless ontology_cross_block.
+    Semantics verified against real Spark with fixture views; these tests pin
+    the SQL shape and the Python wrapper."""
+
+    def _sql(self, cross_block=False):
+        cfg = _cfg()
+        cfg.ontology_cross_block = cross_block
+        return FKPredictor(MagicMock(), cfg)._ontology_typed_column_pairs_sql()
+
+    def test_parent_must_be_primary_table_of_linked_type(self):
+        sql = self._sql()
+        assert "entity_role = 'primary'" in sql
+        assert "JOIN parent_cols p ON l.linked_entity_type = p.entity_type" in sql
+        # parent column: the PK, or a column linked to the same type
+        assert "c.property_role = 'primary_key'" in sql
+        assert "c.linked_entity_type = pt.entity_type" in sql
+        assert "l.table_name != p.table_name" in sql
+
+    def test_no_sibling_self_join_on_linked_type(self):
+        """The old implementation crossed every pair of columns sharing a linked
+        type. The new SQL never joins the linked set to itself."""
+        sql = self._sql()
+        assert "JOIN linked" not in sql
+
+    def test_same_block_guard_by_default(self):
+        sql = self._sql()
+        assert "SUBSTRING_INDEX(l.table_name, '.', 2) = SUBSTRING_INDEX(p.table_name, '.', 2)" in sql
+
+    def test_cross_block_guard_absent_when_enabled(self):
+        assert "SUBSTRING_INDEX" not in self._sql(cross_block=True)
+
+    def test_returns_set_of_child_parent_tuples(self):
+        spark = MagicMock()
+        spark.sql.return_value.collect.return_value = [
+            SimpleNamespace(ta="c.s.encounter", ca="patient_id", tb="c.s.patient", cb="patient_id"),
+        ]
+        p = FKPredictor(spark, _cfg())
+        assert p._ontology_typed_column_pairs() == {
+            ("c.s.encounter", "patient_id", "c.s.patient", "patient_id")
+        }
+
+    def test_empty_set_when_ontology_tables_missing(self):
+        spark = MagicMock()
+        spark.sql.side_effect = Exception("TABLE_OR_VIEW_NOT_FOUND ontology_entities")
+        assert FKPredictor(spark, _cfg())._ontology_typed_column_pairs() == set()
+
+
 # --- TestNeverJoinsVeto ---
 
 
