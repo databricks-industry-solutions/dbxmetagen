@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import json
 import logging
+from functools import lru_cache
 from typing import Dict, Any, List, Tuple, Optional
 from datetime import datetime
 
@@ -294,6 +295,22 @@ def classify_column(
     return ", ".join(sorted(detected_types)), sorted(detected_entities)
 
 
+@lru_cache(maxsize=4)
+def get_cached_analyzer_engine(
+    model_name: str = "en_core_web_md",
+    add_pci: bool = True,
+    add_phi: bool = True,
+) -> "AnalyzerEngine":
+    """Process-wide cached AnalyzerEngine.
+
+    Building the engine loads the spaCy model (hundreds of MB for en_core_web_md/lg),
+    which took seconds per call. PI mode used to rebuild it for every column chunk of
+    every table; the engine is stateless across analyze() calls, so one instance per
+    (model, recognizer set) is reused for the whole run. Failed builds are not cached.
+    """
+    return get_analyzer_engine(model_name=model_name, add_pci=add_pci, add_phi=add_phi)
+
+
 def process_table(
     config: MetadataConfig,
     data: Dict[str, Any],
@@ -317,7 +334,7 @@ def process_table(
     os.makedirs(output_dir, exist_ok=True)
 
     model_name = getattr(config, "spacy_model_names", "en_core_web_md")
-    analyzer = get_analyzer_engine(model_name=model_name)
+    analyzer = get_cached_analyzer_engine(model_name=model_name)
     column_contents = data.get("column_contents", {})
     columns = column_contents.get("columns", [])
     data_rows = column_contents.get("data", [])
