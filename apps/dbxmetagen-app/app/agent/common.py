@@ -24,6 +24,14 @@ except ImportError:
     StateGraph = START = END = add_messages = ToolNode = None
 
 from agent.guardrails import GuardrailConfig
+from exec_context import current_output as _current_output
+
+def out_catalog() -> str:
+    return _current_output()[0]
+
+def out_schema() -> str:
+    return _current_output()[1]
+
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +45,7 @@ _DML_KEYWORDS = {"INSERT", "UPDATE", "DELETE", "DROP", "CREATE", "ALTER", "TRUNC
 
 def fq(table: str) -> str:
     """Fully-qualify a table name with CATALOG.SCHEMA."""
-    return f"{CATALOG}.{SCHEMA}.{table}"
+    return f"{out_catalog()}.{out_schema()}.{table}"
 
 
 # ---------------------------------------------------------------------------
@@ -72,7 +80,7 @@ def check_select_only(query: str) -> Optional[str]:
 def check_table_allowlist(query: str, allowed_tables: set) -> Optional[str]:
     """Return an error string if the query references tables outside the allowed set."""
     q = query.lower()
-    prefix = f"{CATALOG.lower()}.{SCHEMA.lower()}."
+    prefix = f"{out_catalog().lower()}.{out_schema().lower()}."
     for t in allowed_tables:
         q = q.replace(f"{prefix}{t}", t)
     refs = re.findall(r'\bfrom\s+(\w+)|\bjoin\s+(\w+)', q)
@@ -281,6 +289,13 @@ def latest_profiling_join(stats_alias: str = "cs") -> str:
 # VS result cache (session-keyed)
 # ---------------------------------------------------------------------------
 
+def _scoped_session(session_id: str) -> str:
+    """Session caches are per output schema too: a tab that switches Deployment mid-session
+    must not reuse results retrieved from the other schema."""
+    cat, sch = _current_output()
+    return f"{cat}.{sch}::{session_id}"
+
+
 _vs_cache: Dict[str, Dict] = {}
 _vs_cache_lock = threading.Lock()
 VS_CACHE_TTL = timedelta(minutes=10)
@@ -291,6 +306,7 @@ VS_CACHE_MAX_ENTRIES = 1000
 
 
 def vs_cache_get(session_id: str, intent_type: str = "new_question") -> Optional[str]:
+    session_id = _scoped_session(session_id) if session_id else session_id
     """Return cached VS result for a session on refinement/continuation, else None."""
     if intent_type not in ("refinement", "continuation"):
         return None
@@ -307,6 +323,7 @@ def vs_cache_get(session_id: str, intent_type: str = "new_question") -> Optional
 
 
 def vs_cache_put(session_id: str, query: str, result: str):
+    session_id = _scoped_session(session_id) if session_id else session_id
     """Store a VS result in the session cache."""
     with _vs_cache_lock:
         _vs_cache[session_id] = {"query": query, "result": result, "timestamp": time.time()}
@@ -334,6 +351,7 @@ _plan_cache_lock = threading.Lock()
 
 
 def plan_cache_get(session_id: str, domain: str) -> Optional[dict]:
+    session_id = _scoped_session(session_id) if session_id else session_id
     """Return cached retrieval plan for (session, domain), or None."""
     if not session_id:
         return None
@@ -348,6 +366,7 @@ def plan_cache_get(session_id: str, domain: str) -> Optional[dict]:
 
 def plan_cache_put(session_id: str, domain: str, plan: dict):
     """Store a retrieval plan in the session cache."""
+    session_id = _scoped_session(session_id) if session_id else session_id
     if not session_id:
         return
     key = f"{session_id}::{domain}"

@@ -1,3 +1,4 @@
+import { apiFetch } from '../deployment'
 import { useState, useEffect, useRef, useCallback, createContext, useContext, createElement } from 'react'
 
 // Terminal Databricks run lifecycle states — a run in one of these is finished
@@ -44,11 +45,11 @@ export function useJobRunner({ onJobsError } = {}) {
 
   // Load job list + recent run history on mount.
   useEffect(() => {
-    fetch('/api/jobs')
+    apiFetch('/api/jobs')
       .then(r => { if (!r.ok) throw new Error(`${r.status} ${r.statusText}`); return r.json() })
       .then(setJobs)
       .catch(e => { const m = `Failed to load jobs: ${e.message}`; setJobsError(m); onJobsErrorRef.current?.(m) })
-    fetch('/api/jobs/runs')
+    apiFetch('/api/jobs/runs')
       .then(r => r.ok ? r.json() : [])
       .then(runs => setRunHistory(runs.map(r => ({ ...r, _polling: false }))))
       .catch(() => { /* run history is non-critical; leave empty */ })
@@ -59,7 +60,7 @@ export function useJobRunner({ onJobsError } = {}) {
     if (active.length === 0) return
     const updates = await Promise.all(active.map(async (r) => {
       try {
-        const res = await fetch(`/api/jobs/${r.run_id}/status`)
+        const res = await apiFetch(`/api/jobs/${r.run_id}/status`)
         if (!res.ok) return null
         return await res.json()
       } catch { return null }
@@ -93,7 +94,7 @@ export function useJobRunner({ onJobsError } = {}) {
     try {
       const match = jobs.find(j => j.name?.endsWith(jobNameSuffix))
       const body = match ? { job_id: match.job_id, ...params } : { job_name: jobNameSuffix, ...params }
-      const res = await fetch('/api/jobs/run', {
+      const res = await apiFetch('/api/jobs/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -113,7 +114,7 @@ export function useJobRunner({ onJobsError } = {}) {
   }, [jobs])
 
   const refreshRuns = useCallback(() => {
-    fetch('/api/jobs/runs')
+    apiFetch('/api/jobs/runs')
       .then(r => r.ok ? r.json() : [])
       .then(runs => setRunHistory(runs.map(r => ({ ...r, _polling: false }))))
       .catch(() => {})
@@ -124,7 +125,7 @@ export function useJobRunner({ onJobsError } = {}) {
   const cancelRun = useCallback(async (runId) => {
     setRunHistory(prev => prev.map(r => r.run_id === runId ? { ...r, _cancelling: true } : r))
     try {
-      const res = await fetch(`/api/jobs/${runId}/cancel`, { method: 'POST' })
+      const res = await apiFetch(`/api/jobs/${runId}/cancel`, { method: 'POST' })
       if (!res.ok) {
         setRunHistory(prev => prev.map(r => r.run_id === runId ? { ...r, _cancelling: false } : r))
         const j = await res.json().catch(() => ({}))
@@ -150,7 +151,7 @@ export function useJobRunner({ onJobsError } = {}) {
       await new Promise(res => setTimeout(res, intervalMs))
       let data
       try {
-        const res = await fetch(`/api/jobs/${runId}/status`)
+        const res = await apiFetch(`/api/jobs/${runId}/status`)
         if (!res.ok) continue
         data = await res.json()
       } catch { continue }

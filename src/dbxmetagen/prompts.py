@@ -200,8 +200,8 @@ class Prompt(ABC):
                 signature = " ".join([self.full_table_name] + cols)
                 ctx = resolve_customer_context_vector(
                     self.spark,
-                    getattr(self.config, "catalog_name", ""),
-                    getattr(self.config, "schema_name", ""),
+                    getattr(self.config, "context_catalog_name", None) or getattr(self.config, "catalog_name", ""),
+                    getattr(self.config, "context_schema_name", None) or getattr(self.config, "schema_name", ""),
                     self.full_table_name,
                     signature,
                     top_k=top_k,

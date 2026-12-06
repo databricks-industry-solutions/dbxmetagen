@@ -22,6 +22,14 @@ from agent.common import (
 from agent.guardrails import GuardrailConfig, SAFETY_PROMPT_BLOCK, sanitize_output
 from agent.analyst_tools import BLIND_TOOLS, ENRICHED_TOOLS, execute_query
 from agent.tracing import trace, ensure_mlflow_context, tag_trace
+from exec_context import current_output as _current_output
+
+def out_catalog() -> str:
+    return _current_output()[0]
+
+def out_schema() -> str:
+    return _current_output()[1]
+
 
 logger = logging.getLogger(__name__)
 
@@ -30,14 +38,15 @@ logger = logging.getLogger(__name__)
 # Data schema discovery
 # -------------------------------------------------------------------
 
-_data_schemas_cache = None
+_data_schemas_cache: dict = {}  # per output (catalog, schema)
 
 
 def _get_data_schemas() -> str:
     """Query table_knowledge_base for distinct catalog.schema pairs the app has indexed."""
-    global _data_schemas_cache
-    if _data_schemas_cache is not None:
-        return _data_schemas_cache
+    from exec_context import current_output as _co
+    _out = _co()
+    if _out in _data_schemas_cache:
+        return _data_schemas_cache[_out]
     try:
         from agent.analyst_tools import _run_sql, _fq
         result = _run_sql(
@@ -46,12 +55,12 @@ def _get_data_schemas() -> str:
         )
         if result["success"] and result["rows"]:
             pairs = [f"{r['catalog']}.{r['schema']}" for r in result["rows"] if r.get("catalog")]
-            _data_schemas_cache = ", ".join(sorted(set(pairs)))
-            return _data_schemas_cache
+            _data_schemas_cache[_out] = ", ".join(sorted(set(pairs)))
+            return _data_schemas_cache[_out]
     except Exception as e:
         logger.warning("Could not fetch data schemas: %s", e)
-    _data_schemas_cache = f"{CATALOG}.{SCHEMA}"
-    return _data_schemas_cache
+    _data_schemas_cache[_out] = f"{out_catalog()}.{out_schema()}"
+    return _data_schemas_cache[_out]
 
 
 # -------------------------------------------------------------------
@@ -60,7 +69,7 @@ def _get_data_schemas() -> str:
 
 def _blind_prompt() -> str:
     schemas = _get_data_schemas()
-    kb_schema = f"{CATALOG}.{SCHEMA}"
+    kb_schema = f"{out_catalog()}.{out_schema()}"
     return f"""You are a SQL analyst for Databricks. You must write correct Spark SQL
 to answer the user's question about their data.
 
@@ -94,7 +103,7 @@ When writing SQL, use fully qualified table names (catalog.schema.table).
 
 def _enriched_prompt() -> str:
     schemas = _get_data_schemas()
-    kb_schema = f"{CATALOG}.{SCHEMA}"
+    kb_schema = f"{out_catalog()}.{out_schema()}"
     return f"""You are a SQL analyst for Databricks with access to a rich semantic metadata layer.
 You write high-quality Spark SQL by leveraging metadata BEFORE writing queries.
 
@@ -232,12 +241,9 @@ def run_analyst_compare(
     results = {"blind": None, "enriched": None}
     errors = {"blind": None, "enriched": None}
 
-    from api_server import _obo_token_var
-    _obo_token = _obo_token_var.get(None)
+    from exec_context import bind as _bind_ctx
 
     def _run_mode(mode):
-        if _obo_token:
-            _obo_token_var.set(_obo_token)
         try:
             ensure_mlflow_context()
             progress_queue.put({"stage": f"{mode}_running"})
@@ -248,8 +254,9 @@ def run_analyst_compare(
             errors[mode] = str(e)
             progress_queue.put({"stage": f"{mode}_error", "error": str(e)})
 
-    t_blind = threading.Thread(target=_run_mode, args=("blind",), daemon=True)
-    t_enriched = threading.Thread(target=_run_mode, args=("enriched",), daemon=True)
+    # bind: each thread runs in a copy of this request's context (OBO token + Deployment).
+    t_blind = threading.Thread(target=_bind_ctx(_run_mode), args=("blind",), daemon=True)
+    t_enriched = threading.Thread(target=_bind_ctx(_run_mode), args=("enriched",), daemon=True)
 
     progress_queue.put({"stage": "starting"})
     t_blind.start()

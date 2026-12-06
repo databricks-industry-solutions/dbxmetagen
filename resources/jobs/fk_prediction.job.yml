@@ -34,6 +34,14 @@ resources:
           default: "true"
         - name: ontology_cross_block
           default: "false"
+        - name: ontology_bundle
+          default: ${var.ontology_bundle}
+        - name: use_ontology_signals
+          default: "true"
+        - name: ontology_match_bonus_weight
+          default: "0.15"
+        - name: ontology_relaxed_containment
+          default: "false"
         - name: skip_ai_for_declared_fk
           default: "false"
         - name: skip_ai_query_min_observations
@@ -91,6 +99,10 @@ resources:
               cross_schema_penalty: "{{job.parameters.cross_schema_penalty}}"
               table_names: "{{job.parameters.table_names}}"
               sweep_stale_edges: "{{job.parameters.sweep_stale_edges}}"
+              ontology_bundle: "{{job.parameters.ontology_bundle}}"
+              use_ontology_signals: "{{job.parameters.use_ontology_signals}}"
+              ontology_match_bonus_weight: "{{job.parameters.ontology_match_bonus_weight}}"
+              ontology_relaxed_containment: "{{job.parameters.ontology_relaxed_containment}}"
 
       environments:
         - environment_key: default

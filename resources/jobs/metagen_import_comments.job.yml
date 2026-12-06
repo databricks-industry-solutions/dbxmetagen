@@ -62,6 +62,10 @@ resources:
           default: ${var.spacy_model_names}
         - name: use_customer_context
           default: "false"
+        - name: context_catalog_name
+          default: ""
+        - name: context_schema_name
+          default: ""
 
       tasks:
         - task_key: bootstrap_knowledge_bases
@@ -129,6 +133,8 @@ resources:
               include_existing_table_comment: "{{job.parameters.include_existing_table_comment}}"
               use_kb_comments: "true"
               use_customer_context: "{{job.parameters.use_customer_context}}"
+              context_catalog_name: "{{job.parameters.context_catalog_name}}"
+              context_schema_name: "{{job.parameters.context_schema_name}}"
               ontology_bundle: "{{job.parameters.ontology_bundle}}"
               domain_config_path: "{{job.parameters.domain_config_path}}"
               sample_size: "{{job.parameters.sample_size}}"
@@ -162,6 +168,8 @@ resources:
               include_existing_table_comment: "{{job.parameters.include_existing_table_comment}}"
               use_kb_comments: "true"
               use_customer_context: "{{job.parameters.use_customer_context}}"
+              context_catalog_name: "{{job.parameters.context_catalog_name}}"
+              context_schema_name: "{{job.parameters.context_schema_name}}"
               ontology_bundle: "{{job.parameters.ontology_bundle}}"
               domain_config_path: "{{job.parameters.domain_config_path}}"
               sample_size: "{{job.parameters.sample_size}}"

@@ -1,9 +1,12 @@
+import { apiFetch } from '../deployment'
 import React, { useState, useEffect, useRef } from 'react'
 import { InfoTip } from './ui'
 import { cachedFetchObj, TTL } from '../apiCache'
 import { TERMINAL_STATES, classifyRun } from '../hooks/useJobRunner'
 import RunEntry from './RunEntry'
 import TableScopePicker, { scopeToTableNames } from './TableScopePicker'
+import OntologyFitWarning from './OntologyFitWarning'
+import DeploymentSelect from './DeploymentSelect'
 
 const BUNDLE_LS_KEY = 'dbxmetagen_ontologyBundle'
 
@@ -50,6 +53,8 @@ export default function AdvancedPipelinePanel({
   })
   const [bundles, setBundles] = useState([])
   const [bundlesLoading, setBundlesLoading] = useState(false)
+  // Launch from a registered Deployment (server resolves tables/ontology/output); '' = free-form.
+  const [deploymentId, setDeploymentId] = useState('')
 
   // Table scope: explicit All / Selected. Seed from the tables carried over from
   // the Semantic Layer selection (if any); the user can change it here for a
@@ -92,7 +97,7 @@ export default function AdvancedPipelinePanel({
 
   useEffect(() => {
     setBundlesLoading(true)
-    fetch('/api/ontology/bundles')
+    apiFetch('/api/ontology/bundles')
       .then(r => r.ok ? r.json() : [])
       .then(data => setBundles(Array.isArray(data) ? data : []))
       .catch(() => setBundles([]))
@@ -117,7 +122,7 @@ export default function AdvancedPipelinePanel({
 
   const chooseBundle = (b) => {
     setOntologyBundle(b)
-    try { if (b) localStorage.setItem(BUNDLE_LS_KEY, b) } catch { /* ignore */ }
+    try { localStorage.setItem(BUNDLE_LS_KEY, b || '') } catch { /* ignore */ }
   }
 
   // Track ONLY the run this panel launched (by run_id), so a pre-existing or
@@ -173,6 +178,7 @@ export default function AdvancedPipelinePanel({
       use_customer_context: config.use_customer_context,
       include_lineage: config.include_lineage,
       ...(tableNamesParam ? { table_names: tableNamesParam } : {}),
+      ...(deploymentId ? { deployment_id: deploymentId } : {}),
       extra_params: {
         model: config.model,
         sample_size: String(config.sample_size),
@@ -206,11 +212,14 @@ export default function AdvancedPipelinePanel({
         </p>
       )}
 
+      <DeploymentSelect value={deploymentId} onChange={setDeploymentId} />
+
       {/* Ontology bundle selector (required) */}
       <div>
-        <label className="text-xs text-slate-500 dark:text-slate-400 mb-1 block">Ontology bundle <span className="text-slate-400">(required)</span></label>
+        <label className="text-xs text-slate-500 dark:text-slate-400 mb-1 block">Ontology bundle</label>
         <select value={ontologyBundle} onChange={e => chooseBundle(e.target.value)} className="input-base !text-xs" disabled={bundlesLoading}>
-          <option value="">{bundlesLoading ? 'Loading bundles…' : 'Select an ontology bundle…'}</option>
+          <option value="">{bundlesLoading ? 'Loading bundles…' : 'Default (general ontology)'}</option>
+          <option value="none">None (no ontology)</option>
           {bundles.map(b => {
             // The value MUST be the bundle KEY (file stem, e.g. "fhir_r4") --
             // that's what resolve_bundle_path() expects. b.name is the friendly
@@ -221,9 +230,16 @@ export default function AdvancedPipelinePanel({
             return <option key={key} value={key}>{label}</option>
           })}
         </select>
-        {!ontologyBundle && (
-          <p className="text-xs text-amber-600 dark:text-amber-400 mt-1">
-            Select an ontology bundle to run the pipeline.{onNavigate && <> Need a custom one? <button onClick={() => onNavigate('ontologyBuilder')} className="font-semibold text-dbx-lava hover:underline">Build an ontology &rarr;</button></>}
+        {!['none', 'off'].includes((ontologyBundle || '').toLowerCase()) && (
+          <OntologyFitWarning bundle={ontologyBundle || 'general'} />
+        )}
+        {['none', 'off'].includes((ontologyBundle || '').toLowerCase()) ? (
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            Ontology off: entity classification and ontology FK signals are skipped; domains use the general taxonomy. To remove ontology output left by an earlier run, enable the stale-data sweep and leave Incremental unchecked.
+          </p>
+        ) : !ontologyBundle && onNavigate && (
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            Need a custom ontology? <button onClick={() => onNavigate('ontologyBuilder')} className="font-semibold text-dbx-lava hover:underline">Build an ontology &rarr;</button>
           </p>
         )}
       </div>
@@ -300,8 +316,8 @@ export default function AdvancedPipelinePanel({
 
       {/* Run controls */}
       <div className="flex items-center gap-3 flex-wrap">
-        <button onClick={launch} disabled={!!runningAction || !scopeReady || !ontologyBundle}
-          title={!ontologyBundle ? 'Select an ontology bundle to run the pipeline' : (!scopeReady ? 'A catalog and schema are required' : '')}
+        <button onClick={launch} disabled={!!runningAction || (!scopeReady && !deploymentId)}
+          title={!scopeReady ? 'A catalog and schema are required' : ''}
           className="btn-primary btn-md">
           {isRunning ? 'Running…' : (tableCount > 0 ? `Run pipeline (${tableCount} table${tableCount === 1 ? '' : 's'})` : 'Run analytics pipeline')}
         </button>

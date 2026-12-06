@@ -415,7 +415,7 @@ async def _gather_graphrag(query: str, session_id: Optional[str], intent_type: s
             )
             fb_sql = (
                 f"SELECT table_name, domain, subdomain, comment, has_pii, row_count "
-                f"FROM {CATALOG}.{SCHEMA}.table_knowledge_base WHERE {like_clauses} LIMIT 20"
+                f"FROM {out_catalog()}.{out_schema()}.table_knowledge_base WHERE {like_clauses} LIMIT 20"
             )
             fb_tr = await asyncio.to_thread(
                 _safe_tool_call, execute_metadata_sql, {"query": fb_sql}, TOOL_TIMEOUT,
@@ -566,6 +566,14 @@ async def _gather_baseline(query: str):
 
 
 import threading
+from exec_context import current_output as _current_output
+
+def out_catalog() -> str:
+    return _current_output()[0]
+
+def out_schema() -> str:
+    return _current_output()[1]
+
 
 def _make_cancel() -> threading.Event:
     """Create a cancel event (not wired to anything yet -- placeholder for future use)."""

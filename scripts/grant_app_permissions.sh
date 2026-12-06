@@ -45,6 +45,8 @@ TARGET="dev"
 PROFILE="DEFAULT"
 SKIP_VS=false
 STRICT=false   # default: report failed grants and exit 0; --strict exits 1 (CI)
+EXTRA_SCHEMAS=()   # --schema CAT.SCH (repeatable): extra Deployment output schemas
+ALL_DEPLOYMENTS=false  # --all-deployments: add every active Deployment's output schema
 PROBLEMS=()   # every grant that did not apply; reported at the end
 
 usage() {
@@ -54,6 +56,10 @@ Usage: scripts/grant_app_permissions.sh [OPTIONS]
   -p, --profile PROFILE  Databricks CLI profile (default: DEFAULT)
       --no-vs            Skip Vector Search endpoint provisioning + grant
       --strict           Exit 1 if any grant fails (for CI). Default: list them and exit 0
+      --schema CAT.SCH   Also grant on another output schema (a Deployment's). Repeatable.
+                         The schema must already exist (this script does not create it).
+      --all-deployments  Also grant on every active Deployment's output schema, read from the
+                         app's registry table in the home schema (skipped if it doesn't exist).
   -h, --help             Show this help
 EOF
 }
@@ -64,6 +70,8 @@ while [[ $# -gt 0 ]]; do
         -p|--profile) PROFILE="$2"; shift 2 ;;
         --no-vs)      SKIP_VS=true; shift ;;
         --strict)     STRICT=true; shift ;;
+        --schema)     EXTRA_SCHEMAS+=("$2"); shift 2 ;;
+        --all-deployments) ALL_DEPLOYMENTS=true; shift ;;
         --allow-failures) STRICT=false; shift ;;   # backward-compat: this is now the default
         -h|--help)    usage; exit 0 ;;
         *) echo "Unknown option: $1 (use --help)"; exit 1 ;;
@@ -288,14 +296,15 @@ if [ "$(sql_state "${CREATE_RESULT}")" = "SUCCEEDED" ]; then echo "    OK"; else
 GRANT_FAIL=0
 grant_schema_privileges() {
     local principal="$1"
+    local cat="${2:-$CATALOG}" sch="${3:-$SCHEMA}"
     local stmts=(
-        "GRANT USE CATALOG ON CATALOG \`${CATALOG}\` TO \`${principal}\`"
-        "GRANT USE SCHEMA ON SCHEMA \`${CATALOG}\`.\`${SCHEMA}\` TO \`${principal}\`"
-        "GRANT CREATE TABLE ON SCHEMA \`${CATALOG}\`.\`${SCHEMA}\` TO \`${principal}\`"
-        "GRANT SELECT ON SCHEMA \`${CATALOG}\`.\`${SCHEMA}\` TO \`${principal}\`"
-        "GRANT MODIFY ON SCHEMA \`${CATALOG}\`.\`${SCHEMA}\` TO \`${principal}\`"
-        "GRANT READ VOLUME ON SCHEMA \`${CATALOG}\`.\`${SCHEMA}\` TO \`${principal}\`"
-        "GRANT WRITE VOLUME ON SCHEMA \`${CATALOG}\`.\`${SCHEMA}\` TO \`${principal}\`"
+        "GRANT USE CATALOG ON CATALOG \`${cat}\` TO \`${principal}\`"
+        "GRANT USE SCHEMA ON SCHEMA \`${cat}\`.\`${sch}\` TO \`${principal}\`"
+        "GRANT CREATE TABLE ON SCHEMA \`${cat}\`.\`${sch}\` TO \`${principal}\`"
+        "GRANT SELECT ON SCHEMA \`${cat}\`.\`${sch}\` TO \`${principal}\`"
+        "GRANT MODIFY ON SCHEMA \`${cat}\`.\`${sch}\` TO \`${principal}\`"
+        "GRANT READ VOLUME ON SCHEMA \`${cat}\`.\`${sch}\` TO \`${principal}\`"
+        "GRANT WRITE VOLUME ON SCHEMA \`${cat}\`.\`${sch}\` TO \`${principal}\`"
     )
     local stmt result
     for stmt in "${stmts[@]}"; do
@@ -346,6 +355,41 @@ if [ -n "${GOVERNED_DOMAIN_TAG_NAME:-}" ]; then
             echo "      ${GRESULT}"; fi
     done
 fi
+# --- --all-deployments: read active output schemas from the home registry ---
+if [ "${ALL_DEPLOYMENTS}" = true ]; then
+    echo ""
+    echo "=== Reading Deployment output schemas from ${CATALOG}.${SCHEMA}.dbxmetagen_deployments ==="
+    DEP_RESULT=$(run_sql "SELECT DISTINCT output_catalog, output_schema FROM \`${CATALOG}\`.\`${SCHEMA}\`.dbxmetagen_deployments WHERE active = TRUE AND output_catalog IS NOT NULL AND output_schema IS NOT NULL")
+    if [ "$(sql_state "${DEP_RESULT}")" = "SUCCEEDED" ]; then
+        while IFS= read -r fq; do
+            [ -n "${fq}" ] && [ "${fq}" != "${CATALOG}.${SCHEMA}" ] && EXTRA_SCHEMAS+=("${fq}")
+        done < <(echo "${DEP_RESULT}" | python3 -c "import sys,json; d=json.load(sys.stdin); [print(f'{r[0]}.{r[1]}') for r in (d.get('result',{}).get('data_array') or [])]" 2>/dev/null)
+        echo "  Found ${#EXTRA_SCHEMAS[@]} output schema(s) to grant"
+    else
+        echo "  Registry not readable (no Deployments yet?) -- skipping"
+    fi
+fi
+
+# --- Extra Deployment output schemas (--schema CAT.SCH) ---
+# Jobs read shared app inputs (customer context, acronyms, saved bundles) from the home schema
+# granted above and write results to each Deployment's own output schema.
+for fq in ${EXTRA_SCHEMAS[@]+"${EXTRA_SCHEMAS[@]}"}; do
+    x_cat="${fq%%.*}"; x_sch="${fq#*.}"
+    if [ -z "${x_cat}" ] || [ -z "${x_sch}" ] || [ "${x_cat}" = "${fq}" ]; then
+        echo "  Skipping --schema '${fq}': expected CATALOG.SCHEMA" >&2; GRANT_FAIL=1; continue
+    fi
+    echo ""
+    echo "=== Deployment output schema ${x_cat}.${x_sch} ==="
+    [ -n "${SPN_APP_ID:-}" ] && grant_schema_privileges "${SPN_APP_ID}" "${x_cat}" "${x_sch}"
+    [ -n "${JOBS_SP_ID}" ] && grant_schema_privileges "${JOBS_SP_ID}" "${x_cat}" "${x_sch}"
+    if [ -n "${RUN_AS_SP}" ]; then
+        for stmt in "GRANT CREATE VOLUME ON SCHEMA \`${x_cat}\`.\`${x_sch}\` TO \`${RUN_AS_SP}\`"; do
+            echo "  ${stmt}"; result=$(run_sql "${stmt}")
+            if [ "$(sql_state "${result}")" = "SUCCEEDED" ]; then echo "    OK"; else echo "    FAILED"; echo "    ${result}"; GRANT_FAIL=1; fi
+        done
+    fi
+done
+
 if [ "${GRANT_FAIL}" -eq 1 ]; then
     PROBLEMS+=("one or more Unity Catalog GRANT statements (see FAILED above)")
     echo ""

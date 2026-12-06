@@ -1,3 +1,4 @@
+import { apiFetch } from '../deployment'
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import ForceGraph2D from 'react-force-graph-2d'
 import { safeFetch, safeFetchObj, ErrorBanner } from '../App'
@@ -227,7 +228,7 @@ export function FKPredictionsTable({ onRefresh }) {
         dst_table: r.dst_table || parseFQColumn(r.dst_column).table,
         dst_column: r.dst_column,
       }))
-      const res = await fetch('/api/analytics/fk-delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ predictions: body }) })
+      const res = await apiFetch('/api/analytics/fk-delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ predictions: body }) })
       const j = await res.json().catch(() => ({}))
       if (!res.ok) { setError(j.detail || `Server error (${res.status})`); return }
       if (j.deleted > 0) {
@@ -326,7 +327,7 @@ async function applyRowsAsTags(rows) {
     const dst = parseFQColumn(r.dst_column)
     return { src_table: src.table, src_column: src.column, dst_table: dst.table, dst_column: dst.column }
   })
-  const res = await fetch('/api/analytics/fk-apply-as-tags', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ predictions }) })
+  const res = await apiFetch('/api/analytics/fk-apply-as-tags', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ predictions }) })
   return await res.json().catch(() => ({}))
 }
 
@@ -368,7 +369,7 @@ export function FKDDLTable({ onRefresh }) {
         j = await applyRowsAsTags(selectedRows)
       } else {
         const statements = selectedRows.map(r => r.ddl_statement).filter(Boolean)
-        const r = await fetch('/api/analytics/fk-apply', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ statements }) })
+        const r = await apiFetch('/api/analytics/fk-apply', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ statements }) })
         j = await r.json().catch(() => ({}))
       }
       setApplyResult(j.results ? j : { error: j.detail || JSON.stringify(j) })
@@ -453,7 +454,7 @@ export function FKApplyPanel() {
         j = await applyRowsAsTags(highConf)
       } else {
         const statements = highConf.map(r => r.ddl_statement).filter(Boolean)
-        const res = await fetch('/api/analytics/fk-apply', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ statements }) })
+        const res = await apiFetch('/api/analytics/fk-apply', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ statements }) })
         j = await res.json().catch(() => ({}))
       }
       setApplyAllResult(j.results ? j : { error: j.detail || JSON.stringify(j) })
@@ -523,7 +524,7 @@ export default function ForeignKeyGeneration() {
         j = await applyRowsAsTags(highConf)
       } else {
         const statements = highConf.map(r => r.ddl_statement).filter(Boolean)
-        const res = await fetch('/api/analytics/fk-apply', {
+        const res = await apiFetch('/api/analytics/fk-apply', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ statements }),

@@ -21,6 +21,14 @@ from databricks_langchain import ChatDatabricks
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, create_react_agent
+from exec_context import current_output as _current_output
+
+def out_catalog() -> str:
+    return _current_output()[0]
+
+def out_schema() -> str:
+    return _current_output()[1]
+
 
 from agent.metadata_tools import (
     search_metadata, execute_metadata_sql, get_table_summary, get_data_quality,  # noqa: F401
@@ -66,7 +74,7 @@ def get_system_prompt(intent: str, tools: List[BaseTool]) -> str:  # noqa: ARG00
     prompt = f"""You are a metadata intelligence assistant for a Databricks data catalog.
 You help data engineers, analysts, and governance teams understand their data.
 
-Available knowledge base tables in {CATALOG}.{SCHEMA}:
+Available knowledge base tables in {out_catalog()}.{out_schema()}:
 - table_knowledge_base: table_name, catalog, `schema`, comment, domain, subdomain, has_pii, has_phi (NO row_count -- use profiling_snapshots.row_count)
 - column_knowledge_base: table_name, column_name, comment, data_type, classification
 - ontology_entities: entity_id, entity_name, entity_type, description, source_tables, confidence, entity_uri, source_ontology
@@ -86,7 +94,7 @@ EFFICIENCY RULES (you MUST follow these):
 """ + SAFETY_PROMPT_BLOCK
 
     if "execute_metadata_sql" in tool_names:
-        prompt += f"\n\nWhen writing SQL, always use catalog/schema prefix: {CATALOG}.{SCHEMA}."
+        prompt += f"\n\nWhen writing SQL, always use catalog/schema prefix: {out_catalog()}.{out_schema()}."
 
     return prompt
 
@@ -239,13 +247,15 @@ async def run_metadata_agent(
 # Plot generation agent
 # ---------------------------------------------------------------------------
 
-PLOT_SYSTEM_PROMPT = f"""You are a data visualization agent for a metadata intelligence platform.
+def PLOT_SYSTEM_PROMPT() -> str:
+    """Built per call: it names the active output schema."""
+    return f"""You are a data visualization agent for a metadata intelligence platform.
 
 You will receive the text of an agent response about data catalog metadata.
 Your job is to determine if the response contains data that can be plotted, and if so,
 run a SQL query to get precise numbers and return a chart specification.
 
-Available tables in {CATALOG}.{SCHEMA}:
+Available tables in {out_catalog()}.{out_schema()}:
 - table_knowledge_base: table_name, catalog, `schema`, comment, domain, subdomain, has_pii, has_phi (NO row_count -- use profiling_snapshots.row_count)
 - column_knowledge_base: table_name, column_name, comment, data_type, classification, classification_type
 - ontology_entities: entity_id, entity_name, entity_type, description, source_tables, confidence, entity_uri, source_ontology
@@ -285,7 +295,7 @@ def create_plot_spec(content: str, history: Optional[List[Dict]] = None) -> Dict
             ) + f"\n\nAgent response to visualize:\n\n{content}"
 
         result = agent.invoke({
-            "messages": [SystemMessage(content=PLOT_SYSTEM_PROMPT), HumanMessage(content=context)]
+            "messages": [SystemMessage(content=PLOT_SYSTEM_PROMPT()), HumanMessage(content=context)]
         })
 
         for msg in reversed(result.get("messages", [])):

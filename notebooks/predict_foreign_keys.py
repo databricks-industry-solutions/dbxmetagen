@@ -44,8 +44,13 @@ dbutils.widgets.text("fk_data_overlap_min_containment_distinctive", "0.30", "Val
 dbutils.widgets.text("fk_data_overlap_min_distinct", "8", "Value-overlap small-domain veto (min distinct)")
 dbutils.widgets.text("fk_data_overlap_weight", "0.25", "Value-overlap rule_score weight")
 dbutils.widgets.text("fk_data_overlap_max_candidates", "2000", "Value-overlap global candidate ceiling")
+dbutils.widgets.text("fk_data_overlap_max_per_child", "3", "Value-overlap: max parents kept per child column (0 = no cap)")
 dbutils.widgets.text("fk_diagnostics", "false", "Diagnostics: print per-stage counts and pairs below the AI rule-score floor (extra Spark actions)")
 dbutils.widgets.text("fk_mirror_uniqueness_threshold", "0.95", "Mirror veto: both card ratios >= this on low-trust pair -> 1:1 mirror, not FK")
+dbutils.widgets.text("ontology_bundle", "", "Ontology bundle ('none'/'off' turns ontology FK signals off)")
+dbutils.widgets.text("use_ontology_signals", "true", "Use ontology FK signals (true/false)")
+dbutils.widgets.text("ontology_match_bonus_weight", "0.15", "Ontology entity-match score bonus")
+dbutils.widgets.text("ontology_relaxed_containment", "false", "Experimental: ontology-typed pairs use the relaxed value-overlap bar (true/false)")
 dbutils.widgets.text("table_names", "", "Table Names")
 dbutils.widgets.dropdown("federation_mode", "false", ["true", "false"], "Federation Mode")
 
@@ -81,8 +86,13 @@ fk_data_overlap_min_containment_distinctive = float(dbutils.widgets.get("fk_data
 fk_data_overlap_min_distinct = int(dbutils.widgets.get("fk_data_overlap_min_distinct"))
 fk_data_overlap_weight = float(dbutils.widgets.get("fk_data_overlap_weight"))
 fk_data_overlap_max_candidates = int(dbutils.widgets.get("fk_data_overlap_max_candidates"))
+fk_data_overlap_max_per_child = int(dbutils.widgets.get("fk_data_overlap_max_per_child").strip() or "3")
 fk_mirror_uniqueness_threshold = float(dbutils.widgets.get("fk_mirror_uniqueness_threshold"))
 fk_diagnostics = dbutils.widgets.get("fk_diagnostics").strip().lower() == "true"
+ontology_bundle = dbutils.widgets.get("ontology_bundle").strip()
+use_ontology_signals = dbutils.widgets.get("use_ontology_signals").strip().lower() not in ("false", "0", "no")
+ontology_match_bonus_weight = float(dbutils.widgets.get("ontology_match_bonus_weight").strip() or "0.15")
+ontology_relaxed_containment = dbutils.widgets.get("ontology_relaxed_containment").strip().lower() in ("true", "1", "yes")
 
 federation_mode = dbutils.widgets.get("federation_mode").lower() == "true"
 
@@ -102,6 +112,7 @@ print(f"Incremental (embedding path): {incremental}")
 print(f"Max AI candidates: {max_ai_candidates}")
 print(f"Rule score min for AI: {rule_score_min_for_ai}")
 print(f"Max candidates per table pair: {max_candidates_per_table_pair}")
+print(f"Ontology bundle: '{ontology_bundle}', use ontology signals: {use_ontology_signals}")
 
 # COMMAND ----------
 
@@ -143,8 +154,13 @@ _fk_kwargs = dict(
     fk_data_overlap_min_distinct=fk_data_overlap_min_distinct,
     fk_data_overlap_weight=fk_data_overlap_weight,
     fk_data_overlap_max_candidates=fk_data_overlap_max_candidates,
+    fk_data_overlap_max_per_child=fk_data_overlap_max_per_child,
     fk_mirror_uniqueness_threshold=fk_mirror_uniqueness_threshold,
     diagnostics=fk_diagnostics,
+    ontology_bundle=ontology_bundle,
+    use_ontology_signals=use_ontology_signals,
+    ontology_match_bonus_weight=ontology_match_bonus_weight,
+    ontology_relaxed_containment=ontology_relaxed_containment,
 )
 if system_column_patterns is not None:
     _fk_kwargs["system_column_patterns"] = system_column_patterns

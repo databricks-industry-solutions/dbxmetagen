@@ -3524,6 +3524,8 @@ _OPTIONAL_TABLE_DEPS = {
         "disable_flags": ["use_customer_context"],
         "warn_flags": [],
         "created_by": "Build Customer Context step or App UI",
+        # App-managed shared input: lives in the context schema, not the output schema.
+        "location": "context",
     },
 }
 
@@ -3547,7 +3549,12 @@ def validate_optional_tables(spark: "SparkSession", config: Any) -> None:
         if not any(getattr(config, f, False) for f in all_flags):
             continue
 
-        fqn = f"{catalog}.{schema}.{table_short}"
+        if dep.get("location") == "context":
+            cat = getattr(config, "context_catalog_name", None) or catalog
+            sch = getattr(config, "context_schema_name", None) or schema
+            fqn = f"{cat}.{sch}.{table_short}"
+        else:
+            fqn = f"{catalog}.{schema}.{table_short}"
         if table_exists_uc(spark, fqn):
             continue
 
@@ -3605,6 +3612,11 @@ def generate_and_persist_metadata(config: Any) -> None:
     if config.table_names and len(config.table_names) > 1:
         _column_types_cache = prefetch_column_types(spark, config.table_names)
 
+    # Shared app-managed inputs (customer context, acronyms, column descriptions) are read
+    # from the context schema; it defaults to the output schema (see MetadataConfig).
+    _ctx_cat = getattr(config, "context_catalog_name", None) or config.catalog_name
+    _ctx_sch = getattr(config, "context_schema_name", None) or config.schema_name
+
     global _customer_context_cache
     if getattr(config, "use_customer_context", False):
         # 'vector' retrieval is the scalable path: it does NOT load the whole table -- it queries
@@ -3613,12 +3625,12 @@ def generate_and_persist_metadata(config: Any) -> None:
         if getattr(config, "customer_context_retrieval", "exact") == "vector":
             from dbxmetagen.customer_context import prefetch_customer_context_patterns
             _customer_context_cache = prefetch_customer_context_patterns(
-                spark, config.catalog_name, config.schema_name
+                spark, _ctx_cat, _ctx_sch
             )
         else:
             from dbxmetagen.customer_context import prefetch_customer_context
             _customer_context_cache = prefetch_customer_context(
-                spark, config.catalog_name, config.schema_name
+                spark, _ctx_cat, _ctx_sch
             )
     else:
         _customer_context_cache = []
@@ -3627,12 +3639,13 @@ def generate_and_persist_metadata(config: Any) -> None:
     # (schema scope > catalog scope > baseline). Always attempted -- a missing table is a
     # no-op -- because acronyms only enrich the abbreviations hint in the prompt and the
     # baseline global set still ships untouched. One query per run. The acronym TABLE lives
-    # in the output schema (catalog_name.schema_name), so prefetch reads from there; but
+    # in the context schema (context_catalog_name.context_schema_name; the output schema
+    # unless the app passes its home schema), so prefetch reads from there; but
     # scope is matched against the SOURCE tables (config.table_names), consistent with
     # customer_context -- a schema-scoped acronym targets the data schema, not the results schema.
     try:
         from dbxmetagen.customer_context import prefetch_acronyms, merge_acronyms_into_acro_content
-        _acro_rows = prefetch_acronyms(spark, config.catalog_name, config.schema_name)
+        _acro_rows = prefetch_acronyms(spark, _ctx_cat, _ctx_sch)
         config.acro_content = merge_acronyms_into_acro_content(
             config.acro_content, _acro_rows, config.table_names
         )
@@ -3644,7 +3657,7 @@ def generate_and_persist_metadata(config: Any) -> None:
     # runs only (the loader applies them in comment mode).
     if getattr(config, "allow_manual_override", True) and config.mode in ("comment", "pi"):
         from dbxmetagen.overrides import prefetch_customer_overrides
-        prefetch_customer_overrides(spark, config.catalog_name, config.schema_name)
+        prefetch_customer_overrides(spark, _ctx_cat, _ctx_sch)
 
     skipped_tables = []
 

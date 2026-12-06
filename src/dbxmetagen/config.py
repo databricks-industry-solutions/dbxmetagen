@@ -127,6 +127,8 @@ class MetadataConfig:
             "include_profiling_context",
             "include_constraint_context",
             "use_customer_context",
+            "context_catalog_name",
+            "context_schema_name",
             "customer_context_retrieval",
             "customer_context_top_k",
             "max_ai_candidates",
@@ -276,6 +278,18 @@ class MetadataConfig:
         self.use_customer_context = _parse_bool(
             getattr(self, "use_customer_context", False)
         )
+        # Where app-managed shared inputs live (customer_context + its VS index,
+        # customer_acronyms, app-managed column descriptions, app-saved bundles). Default:
+        # the output schema, so CLI behavior is unchanged. The app passes its home schema so
+        # a run into another output schema still sees what the user saved in the app.
+        self.context_catalog_name = (
+            str(getattr(self, "context_catalog_name", "") or "").strip()
+            or getattr(self, "catalog_name", None)
+        )
+        self.context_schema_name = (
+            str(getattr(self, "context_schema_name", "") or "").strip()
+            or getattr(self, "schema_name", None)
+        )
         # Customer-context retrieval mode: 'exact' (default, historical), 'ranked' (lexical
         # relevance within the same scope filter), or 'vector' (opt-in, scalable: per-table
         # scope-prefiltered HYBRID Vector Search against customer_context_vs_index, no in-memory
@@ -361,7 +375,8 @@ class MetadataConfig:
         # Warn when both standalone domain config and ontology bundle are set
         _dcp = getattr(self, "domain_config_path", None)
         _ob = getattr(self, "ontology_bundle", None)
-        if _dcp and _ob:
+        from dbxmetagen.ontology_resolve import is_ontology_disabled
+        if _dcp and _ob and not is_ontology_disabled(_ob):
             print(
                 f"[config] Both domain_config_path='{_dcp}' and ontology_bundle='{_ob}' are set. "
                 f"Domain prediction will use the standalone file; ontology will use the bundle. "

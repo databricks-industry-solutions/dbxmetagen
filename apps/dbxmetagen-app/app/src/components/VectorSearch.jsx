@@ -1,3 +1,4 @@
+import { apiFetch } from '../deployment'
 import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { ErrorBanner } from '../App'
 import { PageHeader, StatCard, SkeletonCards, EmptyState } from './ui'
@@ -52,12 +53,12 @@ export default function VectorSearch() {
   const TERMINAL_STATES = new Set(['TERMINATED', 'SKIPPED', 'INTERNAL_ERROR'])
 
   const loadStatus = () => {
-    fetch('/api/vector/status').then(r => r.ok ? r.json() : null).then(setStatus).catch(() => {})
+    apiFetch('/api/vector/status').then(r => r.ok ? r.json() : null).then(setStatus).catch(() => {})
   }
 
   const pollSyncJob = useCallback(async (runId) => {
     try {
-      const res = await fetch(`/api/jobs/${runId}/status`)
+      const res = await apiFetch(`/api/jobs/${runId}/status`)
       if (!res.ok) return
       const data = await res.json()
       if (TERMINAL_STATES.has(data.state)) {
@@ -83,7 +84,7 @@ export default function VectorSearch() {
     setSearching(true)
     setError(null)
     try {
-      const res = await fetch('/api/vector/search', {
+      const res = await apiFetch('/api/vector/search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: query.trim(), doc_type: docType || null, num_results: numResults, query_type: queryType }),
@@ -100,7 +101,7 @@ export default function VectorSearch() {
     setError(null)
     setSyncResult(null)
     try {
-      const res = await fetch('/api/vector/sync', { method: 'POST' })
+      const res = await apiFetch('/api/vector/sync', { method: 'POST' })
       const data = await res.json()
       if (!res.ok) { setError(data.detail || 'Sync failed'); setSyncing(false); return }
       if (data.run_id) {

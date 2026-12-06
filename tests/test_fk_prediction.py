@@ -232,6 +232,57 @@ class TestColumnPropertyBlockGuard:
         assert "ELEMENT_AT(SPLIT(ap.table_a" not in sql
 
 
+class TestOntologyTypedColumnPairs:
+    """Typed pairs relax value-overlap containment, so they must be structural:
+    child column linked to type T -> a PRIMARY table of T (its PK or a T-linked
+    column). Two sibling columns that both reference T (neither table is T's home)
+    must NOT form a typed pair. Same catalog.schema unless ontology_cross_block.
+    Semantics verified against real Spark with fixture views; these tests pin
+    the SQL shape and the Python wrapper."""
+
+    def _sql(self, cross_block=False):
+        cfg = _cfg()
+        cfg.ontology_cross_block = cross_block
+        return FKPredictor(MagicMock(), cfg)._ontology_typed_column_pairs_sql()
+
+    def test_parent_must_be_primary_table_of_linked_type(self):
+        sql = self._sql()
+        assert "entity_role = 'primary'" in sql
+        assert "JOIN parent_cols p ON l.linked_entity_type = p.entity_type" in sql
+        # parent column: the PK, or a column linked to the same type
+        assert "c.property_role = 'primary_key'" in sql
+        assert "c.linked_entity_type = pt.entity_type" in sql
+        assert "l.table_name != p.table_name" in sql
+
+    def test_no_sibling_self_join_on_linked_type(self):
+        """The old implementation crossed every pair of columns sharing a linked
+        type. The new SQL never joins the linked set to itself."""
+        sql = self._sql()
+        assert "JOIN linked" not in sql
+
+    def test_same_block_guard_by_default(self):
+        sql = self._sql()
+        assert "SUBSTRING_INDEX(l.table_name, '.', 2) = SUBSTRING_INDEX(p.table_name, '.', 2)" in sql
+
+    def test_cross_block_guard_absent_when_enabled(self):
+        assert "SUBSTRING_INDEX" not in self._sql(cross_block=True)
+
+    def test_returns_set_of_child_parent_tuples(self):
+        spark = MagicMock()
+        spark.sql.return_value.collect.return_value = [
+            SimpleNamespace(ta="c.s.encounter", ca="patient_id", tb="c.s.patient", cb="patient_id"),
+        ]
+        p = FKPredictor(spark, _cfg())
+        assert p._ontology_typed_column_pairs() == {
+            ("c.s.encounter", "patient_id", "c.s.patient", "patient_id")
+        }
+
+    def test_empty_set_when_ontology_tables_missing(self):
+        spark = MagicMock()
+        spark.sql.side_effect = Exception("TABLE_OR_VIEW_NOT_FOUND ontology_entities")
+        assert FKPredictor(spark, _cfg())._ontology_typed_column_pairs() == set()
+
+
 # --- TestNeverJoinsVeto ---
 
 
@@ -2058,15 +2109,15 @@ class TestDataOverlapDecision:
             child_unique=True)
         assert score is None
 
-    def test_table_mirror_allowed_when_ontology_corroborates(self):
-        # A genuine 1:1 link that the ontology asserts is exempt from the mirror veto.
+    def test_table_mirror_vetoed_even_when_ontology_typed(self):
+        # The ontology no longer lifts the mirror veto: a confident ontology can be wrong.
         vals = {f"name{i}" for i in range(50)}
         score = _data_overlap_decision(
             vals, vals, child_distinct=50, parent_distinct=50,
             parent_unique=True, parent_card=1.0, ontology_typed=True,
             min_containment=0.85, min_containment_ontology=0.60, min_distinct=8,
             child_unique=True)
-        assert score is not None
+        assert score is None
 
     def test_real_fk_child_is_non_unique(self):
         # The real npi/email case: child repeats parent keys (non-unique) -> NOT vetoed.
@@ -2209,3 +2260,74 @@ class TestValueOverlapGeneratorSmoke:
             p.get_value_overlap_candidates()
         emitted = captured.get("emitted", [])
         assert any(e[2] == "c.s.orders" and e[3] == "c.s.customers" for e in emitted)
+
+
+def test_relaxed_containment_bar_only_with_flag():
+    """Containment stays at the strict bar unless the pair is ontology-typed, and the
+    caller marks pairs typed only when ontology_relaxed_containment is on."""
+    child = {f"v{i}" for i in range(10)}
+    parent = {f"v{i}" for i in range(7)} | {f"p{i}" for i in range(20)}   # 70% contained
+    kw = dict(child_distinct=10, parent_distinct=27, parent_unique=True, parent_card=1.0,
+              min_containment=0.85, min_containment_ontology=0.60, min_distinct=8)
+    assert _data_overlap_decision(child, parent, ontology_typed=False, **kw) is None
+    assert _data_overlap_decision(child, parent, ontology_typed=True, **kw) == 0.7
+
+
+def test_ontology_relationship_generator_avoids_regex_split():
+    """SPLIT(x, '\\.') written in a Python string reached Spark as a regex that splits on
+    every character, so this generator emitted nothing. It must use SUBSTRING_INDEX."""
+    import inspect
+    src = inspect.getsource(FKPredictor.get_ontology_relationship_candidates)
+    assert "SPLIT(" not in src
+    assert "SUBSTRING_INDEX(st.table_name, '.', 2) = SUBSTRING_INDEX(dt.table_name, '.', 2)" in src
+    assert "LOWER(SUBSTRING_INDEX(id, '.', -1)) AS col_short" in src
+
+
+def test_pk_signal_takes_the_bare_column_name():
+    """add_pk_signal used F.split(col, r"\\\\.") -- a regex that never matches a plain dot,
+    so the whole FQN was compared and the ontology PK flags were always False."""
+    import inspect
+    src = inspect.getsource(FKPredictor.add_pk_signal)
+    assert 'F.substring_index(F.col("col_a"), ".", -1)' in src
+    assert 'F.substring_index(F.col("col_b"), ".", -1)' in src
+    assert "F.split(" not in src
+
+
+def test_ontology_relationship_generator_dedups_before_the_cap():
+    """Several relationship/entity rows map to the same table pair; without DISTINCT the
+    duplicates fill the per-table-pair cap and crowd out other column pairs."""
+    import inspect
+    src = inspect.getsource(FKPredictor.get_ontology_relationship_candidates)
+    assert "SELECT DISTINCT st.table_name AS table_a, dt.table_name AS table_b" in src
+    assert "SELECT DISTINCT ca.id AS col_a, cb.id AS col_b," in src
+
+
+def test_unparseable_judge_output_is_treated_as_unjudged():
+    """Malformed judge JSON (e.g. "confidence": 0. nine) parses to a struct of NULLs. That
+    pair was not judged, so it follows the budget-overflow rule (rule_score vs threshold)
+    rather than being recorded as a confident "not an FK"."""
+    import inspect
+    src = inspect.getsource(FKPredictor.ai_judge)
+    assert 'F.col("ai_parsed.is_fk").isNull()' in src
+    assert 'F.col("ai_parsed.confidence").isNull()' in src
+    assert 'F.col("rule_score") >= thresh' in src
+    assert "unparseable_ai_response_heuristic" in src
+
+
+def test_value_overlap_cap_keeps_most_specific_parents_per_child():
+    from dbxmetagen.fk_prediction import _cap_overlap_per_child
+    row = lambda child, parent, cont, pdist: (child, parent, "ta", "tb", "int", "int", cont, pdist)
+    emitted = [
+        row("c.s.f.region_id", "c.s.big.id", 1.0, 5000),
+        row("c.s.f.region_id", "c.s.regions.region_id", 1.0, 8),
+        row("c.s.f.region_id", "c.s.zones.zone_num", 1.0, 12),
+        row("c.s.f.region_id", "c.s.weak.id", 0.9, 9),
+        row("c.s.f.region_id", "c.s.other.id", 1.0, 20),
+        row("c.s.g.npi", "c.s.providers.npi", 0.95, 400),
+    ]
+    out = _cap_overlap_per_child(emitted, 3)
+    region = [t[1] for t in out if t[0] == "c.s.f.region_id"]
+    assert region == ["c.s.regions.region_id", "c.s.zones.zone_num", "c.s.other.id"]
+    assert ("c.s.g.npi", "c.s.providers.npi") in {(t[0], t[1]) for t in out}
+    assert all(len(t) == 7 for t in out)                       # parent size dropped
+    assert len(_cap_overlap_per_child(emitted, 0)) == len(emitted)   # 0 = no cap

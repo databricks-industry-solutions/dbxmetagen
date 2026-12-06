@@ -1,3 +1,4 @@
+import { apiFetch } from '../deployment'
 import React, { useState, useEffect, useRef, lazy, Suspense } from 'react'
 import { ErrorBanner } from '../App'
 import simpleMarkdown from '../utils/simpleMarkdown'
@@ -390,10 +391,10 @@ export default function AgentChat() {
   const mvEndRef = useRef(null)
 
   useEffect(() => {
-    fetch('/api/agent/stats').then(r => r.ok ? r.json() : null).then(setStats).catch(() => {})
-    fetch('/api/agent/suggestions').then(r => r.ok ? r.json() : []).then(setSuggestions).catch(() => {})
-    fetch('/api/agent/domain-stats').then(r => r.ok ? r.json() : null).then(setDomainStats).catch(() => {})
-    fetch('/api/config').then(r => r.ok ? r.json() : {}).then(c => {
+    apiFetch('/api/agent/stats').then(r => r.ok ? r.json() : null).then(setStats).catch(() => {})
+    apiFetch('/api/agent/suggestions').then(r => r.ok ? r.json() : []).then(setSuggestions).catch(() => {})
+    apiFetch('/api/agent/domain-stats').then(r => r.ok ? r.json() : null).then(setDomainStats).catch(() => {})
+    apiFetch('/api/config').then(r => r.ok ? r.json() : {}).then(c => {
       setTraceConfig({ host: c.workspace_host || '', experimentId: c.mlflow_experiment_id || null })
     }).catch(() => {})
   }, [])
@@ -419,7 +420,7 @@ export default function AgentChat() {
 
     // Try SSE stream first, fall back to polling on failure
     try {
-      const res = await fetch('/api/agent/deep/stream', {
+      const res = await apiFetch('/api/agent/deep/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: text, history, mode: useMode, session_id: sessionId }),
@@ -487,7 +488,7 @@ export default function AgentChat() {
 
     // Fallback: submit/poll (legacy path)
     try {
-      const res = await fetch('/api/agent/deep/submit', {
+      const res = await apiFetch('/api/agent/deep/submit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: text, history, mode: useMode, session_id: sessionId }),
@@ -504,7 +505,7 @@ export default function AgentChat() {
       }
       for (let i = 0; i < 300; i++) {
         await new Promise(r => setTimeout(r, 2000))
-        const pollRes = await fetch(`/api/agent/deep/task/${task_id}`)
+        const pollRes = await apiFetch(`/api/agent/deep/task/${task_id}`)
         if (!pollRes.ok) continue
         const task = await pollRes.json()
         if (task.status === 'done') {
@@ -535,7 +536,7 @@ export default function AgentChat() {
     setCompareResult(null)
     const history = messages.filter(m => m.role !== 'error').map(m => ({ role: m.role, content: m.content }))
     try {
-      const res = await fetch('/api/agent/deep/compare', {
+      const res = await apiFetch('/api/agent/deep/compare', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: text, history, session_id: sessionId }),
@@ -552,7 +553,7 @@ export default function AgentChat() {
       }
       for (let i = 0; i < 150; i++) {
         await new Promise(r => setTimeout(r, 2000))
-        const pollRes = await fetch(`/api/agent/deep/task/${task_id}`)
+        const pollRes = await apiFetch(`/api/agent/deep/task/${task_id}`)
         if (!pollRes.ok) continue
         const task = await pollRes.json()
         if (task.status === 'done' && task.result) {
@@ -576,7 +577,7 @@ export default function AgentChat() {
     const history = messages.filter(m => m.role !== 'error').map(m => ({ role: m.role, content: m.content }))
     try {
       setStage('searching')
-      const res = await fetch('/api/agent/chat', {
+      const res = await apiFetch('/api/agent/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: text, history, mode: useMode, session_id: sessionId }),
@@ -631,7 +632,7 @@ export default function AgentChat() {
     setPlotLoading(prev => ({ ...prev, [idx]: true }))
     try {
       const history = messages.slice(0, idx + 1).map(m => ({ role: m.role, content: m.content }))
-      const res = await fetch('/api/agent/plot', {
+      const res = await apiFetch('/api/agent/plot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ content: msg.content, history }),
@@ -653,7 +654,7 @@ export default function AgentChat() {
     setMvLoading(true)
     try {
       const history = mvMessages.map(m => ({ role: m.role, content: m.content }))
-      const res = await fetch('/api/metric-view-agent/stream', {
+      const res = await apiFetch('/api/metric-view-agent/stream', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question: q, history, session_id: mvSessionId }),
       })

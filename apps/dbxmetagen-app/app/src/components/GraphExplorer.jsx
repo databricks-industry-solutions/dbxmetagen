@@ -1,3 +1,4 @@
+import { apiFetch } from '../deployment'
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react'
 import { safeFetch, ErrorBanner } from '../App'
 import { PageHeader, EmptyState } from './ui'
@@ -65,7 +66,7 @@ export default function GraphExplorer({ initialNode, initialEdgeType }) {
     if (ep.edge_type) params.set('edge_type', ep.edge_type)
     if (ep.edge_types) params.set('edge_types', ep.edge_types)
     try {
-      const res = await fetch(`/api/graph/traverse?${params}`)
+      const res = await apiFetch(`/api/graph/traverse?${params}`)
       if (!res.ok) throw new Error(`Error ${res.status}`)
       const data = await res.json()
       setGraphResult(data)
