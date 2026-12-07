@@ -2704,10 +2704,7 @@ def get_generated_metadata_data_aware(
         # Building it can mean a WorkspaceClient + auth round trip; per-table rather
         # than per-run because the client holds a bearer token captured at init.
         if chat_response is None:
-            if config.registered_model_name != "default":
-                chat_response = call_registered_model(config)
-            else:
-                chat_response = MetadataGeneratorFactory.create_generator(config)
+            chat_response = MetadataGeneratorFactory.create_generator(config)
         response, _ = chat_response.get_responses(
             prompt_messages, prompt.prompt_content
         )

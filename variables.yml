@@ -159,7 +159,7 @@ variables:
     description: volume name in which to store DDL files.
     default: generated_metadata
   registered_model_name:
-    description: registered model name
+    description: Deprecated and unsupported; leave as 'default'. Any other value raises an error. To use a different model, set 'model' to its serving endpoint name.
     default: default
   model_type:
     description: Model type

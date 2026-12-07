@@ -376,6 +376,17 @@ class MetadataConfig:
                 f"comment_style must be one of {_VALID_COMMENT_STYLES}, got '{self.comment_style}'"
             )
 
+        # registered_model_name was never implemented: the code path that used it called a
+        # function that did not exist, so any non-default value crashed mid-run. Fail at
+        # config time instead and point at the setting that does work.
+        _rmn = str(getattr(self, "registered_model_name", "default") or "").strip()
+        if _rmn.lower() not in ("", "default", "none", "null"):
+            raise ValueError(
+                f"registered_model_name='{_rmn}' is not supported. Set 'model' to the serving "
+                "endpoint name instead; pay-per-token, provisioned throughput, custom and "
+                "external model endpoints all work there."
+            )
+
         # Fallback for run_id if not provided via kwargs/YAML
         if not self.run_id:
             self.run_id = str(uuid.uuid4())
