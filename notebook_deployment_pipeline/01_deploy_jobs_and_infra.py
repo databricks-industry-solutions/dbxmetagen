@@ -187,6 +187,13 @@ def make_cluster(key, min_w=2, max_w=4, num_w=None, single_node=False):
 def _nb_path(notebook):
     return f"{notebooks_path}/{notebook.removesuffix('.py')}"
 
+def _with_task_owner(notebook, params):
+    """Metadata-generation tasks get a claim owner that is unique per task run and
+    stable across retries (the notebook context does not expose one on current runtimes)."""
+    if notebook.removesuffix(".py") != "generate_metadata":
+        return params
+    return {**(params or {}), "task_owner": "{{job.run_id}}_{{task.name}}"}
+
 def nb_task(key, notebook, params, deps=None, extra_libs=None):
     libs = [whl_lib] + (extra_libs or [])
     return jobs.Task(
@@ -195,7 +202,7 @@ def nb_task(key, notebook, params, deps=None, extra_libs=None):
         job_cluster_key="cluster",
         notebook_task=jobs.NotebookTask(
             notebook_path=_nb_path(notebook),
-            base_parameters=params),
+            base_parameters=_with_task_owner(notebook, params)),
         libraries=libs,
         depends_on=[jobs.TaskDependency(task_key=d) for d in (deps or [])])
 
@@ -206,7 +213,7 @@ def serverless_task(key, notebook, params, deps=None):
         environment_key="default",
         notebook_task=jobs.NotebookTask(
             notebook_path=_nb_path(notebook),
-            base_parameters=params),
+            base_parameters=_with_task_owner(notebook, params)),
         depends_on=[jobs.TaskDependency(task_key=d) for d in (deps or [])])
 
 def jp(name, default):
