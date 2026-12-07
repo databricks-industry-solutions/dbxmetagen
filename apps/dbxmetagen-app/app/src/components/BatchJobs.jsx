@@ -5,7 +5,8 @@ import { PageHeader, EmptyState, Skeleton, InfoTip } from './ui'
 import { useSharedJobRunner, TERMINAL_STATES, classifyRun } from '../hooks/useJobRunner'
 import { useViewMode } from '../hooks/useViewMode'
 import { useCertifiedApplyPolicy } from '../hooks/useCertifiedApplyPolicy'
-import RunEntry from './RunEntry'
+import RunEntry, { RunIssueList } from './RunEntry'
+import { useRunIssues } from '../hooks/useRunIssues'
 import TableScopePicker, { scopeToTableNames } from './TableScopePicker'
 
 class TabErrorBoundary extends Component {
@@ -24,6 +25,24 @@ class TabErrorBoundary extends Component {
     }
     return this.props.children
   }
+}
+
+// Shown when a run finishes while the page is open and some of its tables are missing
+// column metadata. The run itself reports SUCCESS, so this is the only signal in the app.
+function RunIssueAlerts({ alerts, onDismiss }) {
+  if (!alerts?.length) return null
+  return alerts.map(a => (
+    <div key={a.runId} role="status" className="card border-l-4 border-l-amber-400 px-4 py-3 text-sm">
+      <div className="flex items-start justify-between gap-3">
+        <span className="font-semibold text-amber-700 dark:text-amber-400">
+          Run #{a.runId}{a.jobName ? ` (${a.jobName})` : ''} finished, but {a.issues.length} table{a.issues.length === 1 ? '' : 's'} need{a.issues.length === 1 ? 's' : ''} attention.
+        </span>
+        <button onClick={() => onDismiss(a.runId)} className="text-xs text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 font-medium shrink-0"
+          aria-label={`Dismiss notification for run ${a.runId}`}>Dismiss</button>
+      </div>
+      <RunIssueList issues={a.issues} />
+    </div>
+  ))
 }
 
 function HealthWarnings({ health }) {
@@ -283,6 +302,7 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
   const coreRuns = runHistory.filter(r => classifyRun(r) === 'core')
   const activeRuns = coreRuns.filter(r => !TERMINAL_STATES.has(r.state))
   const completedRuns = coreRuns.filter(r => TERMINAL_STATES.has(r.state))
+  const { issuesByRun, alerts: runIssueAlerts, dismissAlert } = useRunIssues(activeRuns, completedRuns)
 
   return (
     <div className="space-y-5">
@@ -291,6 +311,7 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
       <ErrorBanner error={jobsError} />
       <ErrorBanner error={runError} />
       <HealthWarnings health={health} />
+      <RunIssueAlerts alerts={runIssueAlerts} onDismiss={dismissAlert} />
 
       {/* Shared config */}
       <div className="card p-5">
@@ -863,7 +884,7 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
           const page = Math.min(historyPage, totalPages - 1)
           const pageRuns = capped.slice(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE)
           return <>
-            {pageRuns.map(r => <RunEntry key={r.run_id} run={r} />)}
+            {pageRuns.map(r => <RunEntry key={r.run_id} run={r} issues={issuesByRun[String(r.run_id)]} />)}
             {totalPages > 1 && (
               <div className="flex items-center justify-between mt-4 pt-4 border-t border-dbx-oat-dark/30 dark:border-dbx-navy-400/20">
                 <button onClick={() => setHistoryPage(p => Math.max(0, p - 1))} disabled={page === 0}

@@ -1882,3 +1882,66 @@ class TestCustomerContextQuoteSafety:
         assert "CAST(:priority AS INT)" in sql
         bound = {p.name: p.value for p in params}
         assert bound["priority"] == "7"  # bound as string, CAST in SQL
+
+
+# --------------------------------------------------------------------------- #
+# /api/jobs/issues -- tables whose column metadata was only partly written
+# --------------------------------------------------------------------------- #
+class TestRunIssues:
+    def test_parse_run_ids_keeps_digits_only_and_dedupes(self):
+        assert api_server._parse_run_ids("123, 456,abc,123,,7; DROP") == ["123", "456"]
+        assert api_server._parse_run_ids("") == []
+
+    def test_parse_run_ids_caps_at_max(self):
+        ids = ",".join(str(i) for i in range(1, 300))
+        assert len(api_server._parse_run_ids(ids)) == api_server._MAX_ISSUE_RUN_IDS
+
+    def test_no_ids_skips_query(self, monkeypatch):
+        called = []
+        monkeypatch.setattr(api_server, "execute_sql", lambda q, **k: called.append(q) or [])
+        assert api_server._fetch_run_issues("") == {}
+        assert called == []
+
+    def test_groups_rows_by_run_and_queries_only_missing(self, monkeypatch):
+        seen = {}
+
+        def fake_sql(q, **k):
+            seen["q"] = q
+            return [
+                {"run_id": "111", "full_table_name": "c.s.wide", "mode": "comment",
+                 "status": "Incomplete - 25 of 413 columns missing descriptions (model output mismatch); re-run to fill",
+                 "columns_expected": "413", "columns_written": "388", "columns_missing": "25",
+                 "column_issues": "count_mismatch: 25 names vs 24 descriptions", "_updated_at": "t1"},
+                {"run_id": "222", "full_table_name": "c.s.other", "mode": "pi",
+                 "status": "Incomplete - 3 of 10 columns missing classifications (model output mismatch); re-run to fill",
+                 "columns_expected": 10, "columns_written": 7, "columns_missing": 3,
+                 "column_issues": None, "_updated_at": "t2"},
+            ]
+
+        monkeypatch.setattr(api_server, "execute_sql", fake_sql)
+        out = api_server._fetch_run_issues("111,222")
+        assert "run_id IN ('111', '222')" in seen["q"]
+        assert "columns_missing > 0" in seen["q"]
+        assert set(out) == {"111", "222"}
+        wide = out["111"][0]
+        assert (wide["table_name"], wide["columns_missing"], wide["columns_expected"]) == ("c.s.wide", 25, 413)
+        assert out["222"][0]["column_issues"] == ""
+
+    def test_missing_log_table_returns_empty(self, monkeypatch):
+        def boom(q, **k):
+            raise api_server.HTTPException(404, detail="TABLE_OR_VIEW_NOT_FOUND")
+        monkeypatch.setattr(api_server, "execute_sql", boom)
+        assert api_server._fetch_run_issues("111") == {}
+
+    def test_old_log_without_new_columns_returns_empty(self, monkeypatch):
+        def boom(q, **k):
+            raise api_server.HTTPException(500, detail="SQL execution error: [UNRESOLVED_COLUMN] run_id")
+        monkeypatch.setattr(api_server, "execute_sql", boom)
+        assert api_server._fetch_run_issues("111") == {}
+
+    def test_other_errors_propagate(self, monkeypatch):
+        def boom(q, **k):
+            raise api_server.HTTPException(500, detail="PERMISSION_DENIED")
+        monkeypatch.setattr(api_server, "execute_sql", boom)
+        with pytest.raises(api_server.HTTPException):
+            api_server._fetch_run_issues("111")

@@ -408,3 +408,24 @@ class TestReviewAndGenerateMetadataCoverage:
         assert [r["column_name"] for r in column_rows] == ["a", "b"]
         summary = proc.summarize_column_coverage(coverage["expected"], coverage["issues"])
         assert (summary["columns_written"], summary["columns_missing"]) == (2, 3)
+
+
+class TestAddRunIdToLogRow:
+    def test_adds_run_id_as_string(self, proc_mod, base_config_kwargs):
+        proc, _ = proc_mod
+        cfg = _cfg(base_config_kwargs)
+        cfg.run_id = 568220745630251
+        row = proc.add_run_id_to_log_row({"full_table_name": "cat.sch.t", "status": "x"}, cfg)
+        assert row["run_id"] == "568220745630251"
+
+    def test_missing_run_id_is_empty_string_not_none(self, proc_mod, base_config_kwargs):
+        proc, _ = proc_mod
+        cfg = _cfg(base_config_kwargs)
+        cfg.run_id = None
+        assert proc.add_run_id_to_log_row({"status": "x"}, cfg)["run_id"] == ""
+
+    def test_empty_row_left_unchanged(self, proc_mod, base_config_kwargs):
+        proc, _ = proc_mod
+        cfg = _cfg(base_config_kwargs)
+        cfg.run_id = "123"
+        assert proc.add_run_id_to_log_row({}, cfg) == {}

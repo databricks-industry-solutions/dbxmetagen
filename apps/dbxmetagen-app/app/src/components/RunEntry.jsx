@@ -24,8 +24,9 @@ export function stateBadge(state, result) {
   return <span className={`badge ${color}`}>{label}</span>
 }
 
-function runAccentColor(run) {
+function runAccentColor(run, hasIssues) {
   if (!TERMINAL_STATES.has(run.state)) return 'border-l-blue-400'
+  if (hasIssues) return 'border-l-amber-400'
   if (run.result === 'SUCCESS') return 'border-l-emerald-400'
   if (run.result === 'FAILED') return 'border-l-red-400'
   return 'border-l-slate-300 dark:border-l-slate-600'
@@ -55,16 +56,41 @@ function TaskProgress({ tasks }) {
   )
 }
 
-export default function RunEntry({ run, onCancel }) {
+// Tables in a finished run whose column metadata was only partly written (model output
+// didn't match the columns sent). The run itself can still say SUCCESS.
+export function RunIssueList({ issues, max = 5 }) {
+  if (!issues?.length) return null
+  const shown = issues.slice(0, max)
+  return (
+    <div className="mt-2 text-xs bg-amber-50 dark:bg-amber-900/20 text-amber-800 dark:text-amber-200 rounded-lg px-3 py-2 space-y-1">
+      {shown.map((i, n) => (
+        <div key={`${i.table_name}-${n}`} className="break-words">
+          <span className="font-mono">{(i.table_name || '').split('.').pop()}</span>
+          {': '}{i.columns_missing} of {i.columns_expected} columns missing {i.mode === 'pi' ? 'classifications' : 'descriptions'}. Re-run the table to fill them.
+        </div>
+      ))}
+      {issues.length > max && <div>…and {issues.length - max} more table(s).</div>}
+    </div>
+  )
+}
+
+export default function RunEntry({ run, onCancel, issues }) {
   const [expanded, setExpanded] = useState(false)
   const hasTasks = run.tasks && run.tasks.length > 0
   const cancellable = onCancel && !TERMINAL_STATES.has(run.state)
+  const hasIssues = TERMINAL_STATES.has(run.state) && issues?.length > 0
   return (
-    <div className={`py-3 px-4 border-l-4 ${runAccentColor(run)} border-b border-dbx-oat-dark/30 dark:border-dbx-navy-400/20 last:border-b-0`}>
+    <div className={`py-3 px-4 border-l-4 ${runAccentColor(run, hasIssues)} border-b border-dbx-oat-dark/30 dark:border-dbx-navy-400/20 last:border-b-0`}>
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2.5 min-w-0">
           <span className="text-sm font-medium truncate text-slate-800 dark:text-slate-200">{run.job_name || 'Unnamed Job'}</span>
           {stateBadge(run.state, run.result)}
+          {hasIssues && (
+            <span className="badge bg-amber-50 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300"
+              title="Some tables in this run are missing column metadata">
+              Completed with issues
+            </span>
+          )}
           {!TERMINAL_STATES.has(run.state) && (
             <span className="inline-block w-2 h-2 bg-blue-500 rounded-full animate-pulse" title="Checking status..." />
           )}
@@ -95,6 +121,7 @@ export default function RunEntry({ run, onCancel }) {
           {run.state_message}
         </div>
       )}
+      {hasIssues && <RunIssueList issues={issues} />}
       {hasTasks && !expanded && <TaskProgress tasks={run.tasks} />}
       {hasTasks && expanded && (
         <div className="mt-2.5 space-y-1 animate-slide-up">

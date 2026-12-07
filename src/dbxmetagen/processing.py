@@ -674,6 +674,18 @@ def summarize_column_coverage(
     }
 
 
+def add_run_id_to_log_row(log_dict: Dict[str, Any], config: MetadataConfig) -> Dict[str, Any]:
+    """
+    Tag a ``table_processing_log`` row with the job run that wrote it, so the app can show
+    each run's table-level outcomes. An empty row (nothing to log) is returned unchanged.
+    ``run_id`` is always a string; it is never None because the log writer infers its
+    schema from a single row.
+    """
+    if log_dict:
+        log_dict["run_id"] = str(config.run_id) if config.run_id else ""
+    return log_dict
+
+
 def build_processing_status(
     base_status: str,
     coverage: Optional[Dict[str, Any]] = None,
@@ -3893,7 +3905,7 @@ def generate_and_persist_metadata(config: Any) -> None:
             try:
                 logger.debug("Writing to log table...")
                 write_to_log_table(
-                    log_dict,
+                    add_run_id_to_log_row(log_dict, config),
                     f"{config.catalog_name}.{config.schema_name}.table_processing_log",
                 )
                 logger.info(

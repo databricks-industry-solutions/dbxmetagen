@@ -1625,6 +1625,78 @@ def list_recent_runs(limit: int = 50):
     return runs[:limit]
 
 
+_MAX_ISSUE_RUN_IDS = 100
+
+
+def _parse_run_ids(run_ids: str) -> list[str]:
+    """Comma-separated job run ids -> de-duplicated list of digit-only ids (max 100).
+    Anything that isn't all digits is dropped, so the ids are safe to inline in SQL."""
+    out: list[str] = []
+    for part in (run_ids or "").split(","):
+        rid = part.strip()
+        if rid.isdigit() and rid not in out:
+            out.append(rid)
+    return out[:_MAX_ISSUE_RUN_IDS]
+
+
+def _group_run_issues(rows: list[dict]) -> dict[str, list[dict]]:
+    """table_processing_log rows -> {run_id: [issue, ...]} with numeric counts."""
+    def _int(v):
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return 0
+
+    grouped: dict[str, list[dict]] = {}
+    for r in rows:
+        grouped.setdefault(str(r.get("run_id")), []).append({
+            "table_name": r.get("full_table_name"),
+            "mode": r.get("mode"),
+            "status": r.get("status"),
+            "columns_expected": _int(r.get("columns_expected")),
+            "columns_written": _int(r.get("columns_written")),
+            "columns_missing": _int(r.get("columns_missing")),
+            "column_issues": r.get("column_issues") or "",
+            "updated_at": r.get("_updated_at"),
+        })
+    return grouped
+
+
+def _fetch_run_issues(run_ids: str) -> dict[str, list[dict]]:
+    """Tables in the given job runs whose column metadata was only partly written.
+
+    A job run can finish SUCCESS while some tables' column batches were dropped because the
+    model's output didn't match the columns it was sent (see processing.py,
+    _resolve_column_content_pairs). Those tables are logged in table_processing_log with
+    columns_missing > 0. Returns {run_id: [issue, ...]}, only for runs that have issues.
+    Logs written before run_id / columns_missing existed have no such rows, so they return {}.
+    """
+    ids = _parse_run_ids(run_ids)
+    if not ids:
+        return {}
+    q = (
+        "SELECT run_id, full_table_name, mode, status, columns_expected, columns_written, "
+        f"columns_missing, column_issues, _updated_at FROM {fq('table_processing_log')} "
+        f"WHERE run_id IN ({', '.join(repr(i) for i in ids)}) AND columns_missing > 0 "
+        "ORDER BY _updated_at"
+    )
+    try:
+        rows = execute_sql(q)
+    except HTTPException as e:
+        # No log table yet (fresh install), or an older log without the new columns.
+        if e.status_code == 404 or "UNRESOLVED_COLUMN" in str(e.detail):
+            return {}
+        raise
+    return _group_run_issues(rows)
+
+
+@app.get("/api/jobs/issues")
+def get_run_issues(run_ids: str = ""):
+    """{run_id: [issue, ...]} for runs whose tables were only partly written (see
+    _fetch_run_issues). Takes a comma-separated list so the UI makes one request."""
+    return _fetch_run_issues(run_ids)
+
+
 _JOB_NAME_KEYWORDS = {
     "metadata",
     "metagen",
