@@ -22,7 +22,7 @@ function saveDismissed(set) {
 function IssueCard({ note, onDismiss }) {
   const [open, setOpen] = useState(false)
   const anyFailed = note.failed > 0
-  const accent = anyFailed ? 'border-l-red-500' : 'border-l-amber-500'
+  const accent = anyFailed ? 'border-l-red-500 dark:border-l-red-500' : 'border-l-amber-500 dark:border-l-amber-500'
   const shown = note.issues.slice(0, MAX_TABLES_SHOWN)
   return (
     <div role="alert" className={`card border-l-4 ${accent} p-4 shadow-lg w-[26rem] max-w-[calc(100vw-2rem)]`}>
