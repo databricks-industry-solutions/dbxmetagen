@@ -112,6 +112,24 @@ def message_text(content: Any) -> str:
 _compat_classes: Dict[int, type] = {}
 
 
+def _flatten_final_answers(result: Any) -> None:
+    """Turn list-shaped content into plain text on messages that carry no tool calls.
+
+    Callers read ``response.content`` as a string (``.strip()``, JSON parsing). Tool-call
+    turns are left untouched: an agent loop may need to send their reasoning parts back.
+    """
+    for gen in getattr(result, "generations", None) or []:
+        msg = getattr(gen, "message", None)
+        if msg is None or getattr(msg, "tool_calls", None):
+            continue
+        content = getattr(msg, "content", None)
+        if isinstance(content, list):
+            try:
+                msg.content = message_text(content)
+            except Exception:  # noqa: BLE001 -- never fail a call over formatting
+                pass
+
+
 def _compat_class(base: type) -> type:
     """ChatDatabricks subclass that omits rejected parameters and retries once after
     learning a rejection. Built lazily so test stubs of databricks_langchain still import."""
@@ -128,30 +146,36 @@ def _compat_class(base: type) -> type:
 
         def _generate(self, *args, **kwargs):
             try:
-                return super()._generate(*args, **kwargs)
+                result = super()._generate(*args, **kwargs)
             except Exception as exc:  # noqa: BLE001 -- re-raised unless a capability was learned
-                if note_error(getattr(self, "model", None), exc) and rejects_temperature(
+                if not (note_error(getattr(self, "model", None), exc) and rejects_temperature(
                     getattr(self, "model", None)
-                ):
-                    return super()._generate(*args, **kwargs)
-                raise
+                )):
+                    raise
+                result = super()._generate(*args, **kwargs)
+            _flatten_final_answers(result)
+            return result
 
     CompatChatDatabricks.__name__ = "CompatChatDatabricks"
     _compat_classes[id(base)] = CompatChatDatabricks
     return CompatChatDatabricks
 
 
-def chat_model(endpoint: str, **kwargs: Any):
+def chat_model(endpoint: Optional[str] = None, cls: Any = None, **kwargs: Any):
     """A ``ChatDatabricks`` for ``endpoint`` that works on Claude 5.x as well as older models.
 
-    Accepts the same keyword arguments as ``ChatDatabricks``. ``temperature`` is still
-    sent to endpoints that accept it.
+    Accepts the same keyword arguments as ``ChatDatabricks``; ``temperature`` is still sent
+    to endpoints that accept it. Pass ``cls`` to build from a specific class (call sites pass
+    their module's ``ChatDatabricks`` so tests can keep patching it); a non-class ``cls``
+    (a mock) is called as-is.
     """
-    from databricks_langchain import ChatDatabricks
-
-    if not isinstance(ChatDatabricks, type):  # stubbed in unit tests
-        return ChatDatabricks(endpoint=endpoint, **kwargs)
-    return _compat_class(ChatDatabricks)(endpoint=endpoint, **kwargs)
+    if cls is None:
+        from databricks_langchain import ChatDatabricks as cls  # noqa: N813
+    if endpoint is not None:
+        kwargs["endpoint"] = endpoint
+    if not isinstance(cls, type):  # patched or stubbed
+        return cls(**kwargs)
+    return _compat_class(cls)(**kwargs)
 
 
 def _reset_for_tests() -> None:

@@ -162,3 +162,83 @@ class TestInvokeStructuredOnClaude5:
         llm.with_structured_output.assert_not_called()
         chat_client._LLM_CACHE.clear()
 
+
+
+class TestFinalAnswerFlattening:
+    def _result(self, content, tool_calls=None):
+        msg = types.SimpleNamespace(content=content, tool_calls=tool_calls or [])
+        return types.SimpleNamespace(generations=[types.SimpleNamespace(message=msg)]), msg
+
+    def test_list_content_becomes_text(self):
+        res, msg = self._result([{"type": "reasoning", "summary": []}, {"type": "text", "text": "hello"}])
+        lc._flatten_final_answers(res)
+        assert msg.content == "hello"
+
+    def test_tool_call_turns_untouched(self):
+        raw = [{"type": "reasoning"}, {"type": "text", "text": "calling"}]
+        res, msg = self._result(raw, tool_calls=[{"name": "t"}])
+        lc._flatten_final_answers(res)
+        assert msg.content is raw
+
+    def test_compat_generate_flattens(self):
+        class R(_FakeChat):
+            def _generate(self, messages, **kw):
+                m = types.SimpleNamespace(content=[{"type": "text", "text": "x"}], tool_calls=[])
+                return types.SimpleNamespace(generations=[types.SimpleNamespace(message=m)])
+
+        out = lc._compat_class(R)(endpoint="databricks-claude-sonnet-5-5")._generate([])
+        assert out.generations[0].message.content == "x"
+
+
+class TestChatModelFactory:
+    def test_mock_cls_called_directly(self):
+        cls = MagicMock()
+        lc.chat_model(endpoint="ep", cls=cls, temperature=0.1)
+        cls.assert_called_once_with(endpoint="ep", temperature=0.1)
+
+    def test_real_class_gets_compat_subclass(self):
+        llm = lc.chat_model("databricks-claude-sonnet-5-5", cls=_FakeChat, temperature=0.1)
+        assert type(llm).__name__ == "CompatChatDatabricks" and isinstance(llm, _FakeChat)
+
+
+class TestOntologyAiQueryParsing:
+    def test_structured_result(self):
+        from dbxmetagen.ontology import _ai_query_entity
+
+        cls = types.SimpleNamespace(result=types.SimpleNamespace(entity_type="Person", confidence=0.9))
+        assert _ai_query_entity(cls, True) == ("Person", 0.9)
+
+    @pytest.mark.parametrize("text,expected", [
+        ('{"entity_type": "Person", "confidence": 0.8}', ("Person", 0.8)),
+        ('```json\n{"entity_type": "Order", "confidence": "0.7"}\n```', ("Order", 0.7)),
+        ('Here you go: {"result": {"entity_type": "Product", "confidence": 1}}', ("Product", 1.0)),
+        ("no json here", (None, None)),
+        ('{"entity_type": null}', (None, None)),
+    ])
+    def test_text_result(self, text, expected):
+        from dbxmetagen.ontology import _ai_query_entity
+
+        assert _ai_query_entity(types.SimpleNamespace(result=text), False) == expected
+
+    def test_missing_result(self):
+        from dbxmetagen.ontology import _ai_query_entity
+
+        assert _ai_query_entity(None, False) == (None, None)
+        assert _ai_query_entity(types.SimpleNamespace(result=None, errorMessage="x"), True) == (None, None)
+
+
+class TestNoBareChatDatabricks:
+    def test_every_construction_goes_through_chat_model(self):
+        import pathlib
+        import re
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        offenders = []
+        for base in (root / "src" / "dbxmetagen", root / "apps" / "dbxmetagen-app" / "app"):
+            for f in base.rglob("*.py"):
+                if "tests" in f.parts or "node_modules" in f.parts or f.name == "llm_compat.py":
+                    continue
+                for n, line in enumerate(f.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                    if re.search(r"(?<![\w.])ChatDatabricks\(", line):
+                        offenders.append(f"{f.relative_to(root)}:{n}")
+        assert not offenders, "construct LLM clients via dbxmetagen.llm_compat.chat_model: " + ", ".join(offenders)

@@ -15,6 +15,8 @@ from datetime import timedelta
 from typing import Annotated, Dict, List, Optional, TypedDict
 
 from databricks_langchain import ChatDatabricks
+
+from dbxmetagen.llm_compat import chat_model
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 try:
     from langgraph.graph import StateGraph, START, END
@@ -50,7 +52,7 @@ _cached_llm = None
 def get_llm() -> ChatDatabricks:
     global _cached_llm
     if _cached_llm is None:
-        _cached_llm = ChatDatabricks(endpoint=MODEL, temperature=0, max_retries=6)
+        _cached_llm = chat_model(cls=ChatDatabricks, endpoint=MODEL, temperature=0, max_retries=6)
     return _cached_llm
 
 
