@@ -1,6 +1,6 @@
 [project]
 name = "dbxmetagen"
-version = "0.10.83"
+version = "0.10.84"
 description = "Generates comments and identifies and classifies other metadata for Delta tables in Databricks."
 readme = "README.md"
 authors = [{ name = "Eli Swanson", email = "eli.swanson@databricks.com" }]
@@ -44,6 +44,14 @@ dependencies = [
     # directly here so removing ydata doesn't silently drop the analytics-pipeline graph
     # viz. Pure-Python and light -- does not reintroduce the numba/statsmodels weight.
     "networkx>=2.8,<4",
+    # uvicorn is not imported by dbxmetagen; it arrives via mlflow-skinny. The floor is
+    # a resolver hint for classic ML runtimes: databricks-langchain allows the langchain
+    # 1.x stack, and while resolving that against the runtime's langchain 0.3 packages,
+    # pip backtracks down through old uvicorn releases until a 0.12.x sdist fails to
+    # build ("README.md not found"), failing the cluster library install. With the
+    # floor, pip resolves directly on DBR 17.3 ML (which ships uvicorn 0.37, so no
+    # upgrade is forced there).
+    "uvicorn>=0.30,<1",
 ]
 
 [project.optional-dependencies]
