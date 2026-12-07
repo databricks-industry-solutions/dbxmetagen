@@ -22,8 +22,8 @@ resources:
         - name: eval_schema
           default: investing_ops_eval
         - name: model_serving_endpoint
-          # Must match an endpoint available on the target workspace (FEVM: databricks-claude-sonnet-4-6)
-          default: databricks-claude-sonnet-4-6
+          # Must match an endpoint available on the target workspace. Defaults to the bundle's model.
+          default: ${var.model}
         - name: ontology_bundle
           default: schema_org
         - name: fred_secret_scope

@@ -9,7 +9,7 @@
 # Optional:
 #   --table-names   Tables to process (default: samples.nyctaxi.trips)
 #   --schema        Output schema (default: example_test_<timestamp>)
-#   --model         Model endpoint (default: databricks-claude-sonnet-4-6)
+#   --model         Model endpoint (default: databricks-claude-sonnet-5-5)
 #   --no-cleanup    Skip dropping the output schema after the run
 #   --no-wait       Submit the job and exit without waiting for completion
 
@@ -23,7 +23,7 @@ CATALOG=""
 WAREHOUSE_ID=""
 TABLE_NAMES="samples.nyctaxi.trips"
 SCHEMA="example_test_$(date +%s)"
-MODEL="databricks-claude-sonnet-4-6"
+MODEL="databricks-claude-sonnet-5-5"
 CLEANUP=true
 WAIT=true
 

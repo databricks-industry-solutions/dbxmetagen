@@ -9,8 +9,8 @@
   "_comment_node_type": "Job-cluster node type. AWS i3.2xlarge (default), Azure Standard_D8s_v3, GCP n2-highmem-8.",
   "node_type": "i3.2xlarge",
 
-  "_comment_model": "LLM endpoint used by BOTH jobs and the app. Default databricks-claude-sonnet-4-6.",
-  "model": "databricks-claude-sonnet-4-6",
+  "_comment_model": "LLM endpoint used by BOTH jobs and the app. Default databricks-claude-sonnet-5-5; databricks-claude-sonnet-4-6 is still supported.",
+  "model": "databricks-claude-sonnet-5-5",
 
   "_comment_cluster_policy": "CLUSTER POLICY: a plain string ID, wired into both classic job clusters (metadata_job_cluster + lakebase_job_cluster). Left EMPTY here so copying this file verbatim gives a safe policy-free deploy; to apply a policy set policy_id to your cluster policy ID (e.g. \"001DD81A49229D7C\", from Settings > Compute > Cluster policies). Requires Databricks CLI >= 1.10.0, which drops an empty policy_id before deploy (older CLIs send \"\" and the Jobs API rejects it). ADVANCED: for full cluster tuning you can instead override the WHOLE metadata_job_cluster complex variable -- copy its default block from variables.yml, keep node_type_id/spark_version, and add policy_id + apply_policy_default_values.",
   "policy_id": "",

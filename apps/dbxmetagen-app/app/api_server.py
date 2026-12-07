@@ -114,11 +114,15 @@ def invalidate_query_caches():
     with _sl_context_lock:
         _sl_context_cache.clear()
 
-_LLM_MODEL = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-4-6")
-_AVAILABLE_MODELS = [
+_LLM_MODEL = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-5-5")
+# The configured model is always listed first, so the model picker can never show a
+# different model than the one a job is submitted with. databricks-claude-sonnet-4-6 stays selectable.
+_AVAILABLE_MODELS = list(dict.fromkeys([
+    _LLM_MODEL,
+    "databricks-claude-sonnet-5-5",
     "databricks-claude-sonnet-4-6",
     "databricks-gpt-oss-120b",
-]
+]))
 
 # Serving-endpoint names are a constrained identifier charset (letters, digits,
 # and _ . -). AI_QUERY's first arg is a literal that CANNOT be a bind parameter,
@@ -13301,7 +13305,7 @@ def genie_enrich_description(req: GenieEnrichDescriptionRequest):
     from databricks_langchain import ChatDatabricks
 
     from dbxmetagen.llm_compat import chat_model
-    model = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-4-6")
+    model = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-5-5")
     llm = chat_model(cls=ChatDatabricks, endpoint=model, temperature=0.1, max_tokens=2048, max_retries=1, request_timeout=60)
     messages = [
         {"role": "system", "content": (

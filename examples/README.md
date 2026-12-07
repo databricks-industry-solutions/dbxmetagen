@@ -15,7 +15,7 @@ That's it. Each notebook `%pip install`s dbxmetagen from GitHub `main` and resta
 ## Prerequisites
 
 - A Databricks workspace with Unity Catalog enabled
-- Access to a foundation model endpoint (default: `databricks-claude-sonnet-4-6`)
+- Access to a foundation model endpoint (default: `databricks-claude-sonnet-5-5`)
 - Tables you want to generate metadata for
 - A SQL warehouse ID (for Genie space creation in step 05)
 
@@ -40,7 +40,7 @@ All notebooks share configuration via `helpers/common.py` (loaded with `%run`). 
 | `catalog_name` | Yes | -- | Target UC catalog |
 | `table_names` | No | `catalog.schema.*` | Comma-separated FQNs or wildcard |
 | `schema_name` | No | `metadata_results` | Output schema for metadata tables |
-| `model_endpoint` | No | `databricks-claude-sonnet-4-6` | Foundation model endpoint |
+| `model_endpoint` | No | `databricks-claude-sonnet-5-5` | Foundation model endpoint |
 | `ontology_bundle` | No | `general` | `general`, `healthcare`, `financial_services`, `retail_cpg` |
 | `warehouse_id` | For step 05 | -- | SQL warehouse for Genie spaces |
 | `volume_name` | No | `generated_metadata` | UC Volume for exports |
@@ -72,7 +72,7 @@ tasks:
       base_parameters:
         catalog_name: my_catalog
         table_names: my_catalog.my_schema.*
-        model_endpoint: databricks-claude-sonnet-4-6
+        model_endpoint: databricks-claude-sonnet-5-5
     environment_key: default
 
   - task_key: build_knowledge_bases
@@ -90,7 +90,7 @@ tasks:
       base_parameters:
         catalog_name: my_catalog
         ontology_bundle: general
-        model_endpoint: databricks-claude-sonnet-4-6
+        model_endpoint: databricks-claude-sonnet-5-5
     environment_key: default
 
   - task_key: generate_semantic_layer
@@ -99,7 +99,7 @@ tasks:
       notebook_path: /Workspace/Users/you@company.com/dbxmetagen_examples/04_generate_semantic_layer
       base_parameters:
         catalog_name: my_catalog
-        model_endpoint: databricks-claude-sonnet-4-6
+        model_endpoint: databricks-claude-sonnet-5-5
     environment_key: default
 
   - task_key: create_genie_spaces
@@ -109,7 +109,7 @@ tasks:
       base_parameters:
         catalog_name: my_catalog
         warehouse_id: your_warehouse_id
-        model_endpoint: databricks-claude-sonnet-4-6
+        model_endpoint: databricks-claude-sonnet-5-5
     environment_key: default
 
 environments:

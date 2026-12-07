@@ -26,7 +26,7 @@ dbutils.widgets.text("catalog_name", "", "Catalog Name (required)")
 dbutils.widgets.text("schema_name", "metadata_results", "Output Schema")
 dbutils.widgets.text("volume_name", "generated_metadata", "Volume Name")
 dbutils.widgets.text("table_names", "", "Table Names (comma-separated or catalog.schema.*)")
-dbutils.widgets.text("model_endpoint", "databricks-claude-sonnet-4-6", "Model Endpoint")
+dbutils.widgets.text("model_endpoint", "databricks-claude-sonnet-5-5", "Model Endpoint")
 dbutils.widgets.text("warehouse_id", "", "SQL Warehouse ID (for Genie)")
 dbutils.widgets.dropdown("ontology_bundle", "general", ["general", "healthcare", "financial_services", "retail_cpg"], "Ontology Bundle")
 

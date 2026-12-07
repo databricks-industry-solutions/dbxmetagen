@@ -37,7 +37,7 @@ from agent.tracing import trace, ensure_mlflow_context, get_mlflow, maybe_span, 
 
 logger = logging.getLogger(__name__)
 
-MODEL = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-4-6")
+MODEL = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-5-5")
 TOOL_TIMEOUT = 30  # hard timeout per tool call (seconds)
 
 _local = threading.local()

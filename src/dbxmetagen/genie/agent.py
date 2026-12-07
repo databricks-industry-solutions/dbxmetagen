@@ -520,7 +520,7 @@ def run_genie_agent(
     warehouse_id: str,
     context: Dict[str, Any],
     progress_queue: queue.Queue,
-    model_endpoint: str = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-4-6"),
+    model_endpoint: str = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-5-5"),
     refinement_feedback: Optional[str] = None,
     prior_result: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:

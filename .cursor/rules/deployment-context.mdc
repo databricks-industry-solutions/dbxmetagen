@@ -12,10 +12,11 @@
 
 Foundation model endpoints on this workspace (pay-per-token, no provisioning needed):
 
-- `databricks-claude-sonnet-4-6` -- primary LLM for metadata generation, domain classification, ontology, analysis agents
+- `databricks-claude-sonnet-5-5` -- primary LLM (default) for metadata generation, domain classification, ontology, analysis agents
+- `databricks-claude-sonnet-4-6` -- previous default, still supported
 - `databricks-bge-large-en` -- embedding model for graph node embeddings and similarity search
 
-**Not available**: `databricks-claude-sonnet-4-7` does not exist on FEVM workspaces. Always use `databricks-claude-sonnet-4-6` as the default in job YAML and notebook widgets.
+**Model defaults**: job YAMLs use `${var.model}`; never hard-code an endpoint name there. Claude 5.x endpoints reject `temperature` and forced tool use: construct LLM clients with `dbxmetagen.llm_compat.chat_model`, never `ChatDatabricks(` directly.
 
 ## Incremental Behavior
 

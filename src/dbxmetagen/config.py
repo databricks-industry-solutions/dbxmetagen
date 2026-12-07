@@ -10,7 +10,7 @@ from dbxmetagen.user_utils import sanitize_user_identifier, get_current_user
 
 _logger = logging.getLogger(__name__)
 
-DEFAULT_CLASSIFICATION_MODEL = "databricks-claude-sonnet-4-6"
+DEFAULT_CLASSIFICATION_MODEL = "databricks-claude-sonnet-5-5"
 
 
 def _parse_bool(value):

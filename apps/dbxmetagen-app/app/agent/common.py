@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 CATALOG = os.environ.get("CATALOG_NAME", "")
 SCHEMA = os.environ.get("SCHEMA_NAME", "")
 WAREHOUSE_ID = os.environ.get("WAREHOUSE_ID", "")
-MODEL = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-4-6")
+MODEL = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-5-5")
 
 _DML_KEYWORDS = {"INSERT", "UPDATE", "DELETE", "DROP", "CREATE", "ALTER", "TRUNCATE"}
 

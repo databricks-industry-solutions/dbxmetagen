@@ -60,7 +60,7 @@ resources:
         - name: include_lineage
           default: "false"
         - name: model
-          default: "databricks-claude-sonnet-4-6"
+          default: ${var.model}
         - name: spacy_model_names
           default: ${var.spacy_model_names}
         - name: comment_style

@@ -31,7 +31,7 @@ from agent.metadata_tools import (
 
 logger = logging.getLogger(__name__)
 
-MODEL = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-4-6")
+MODEL = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-5-5")
 
 QUICK_MAX_TOOL_ROUNDS = 4
 

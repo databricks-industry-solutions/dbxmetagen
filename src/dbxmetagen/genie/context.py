@@ -1537,7 +1537,7 @@ def generate_section_assist(
     from databricks_langchain import ChatDatabricks
     from dbxmetagen.llm_compat import chat_model
 
-    model = model_endpoint or os.environ.get("LLM_MODEL", "databricks-claude-sonnet-4-6")
+    model = model_endpoint or os.environ.get("LLM_MODEL", "databricks-claude-sonnet-5-5")
     llm = chat_model(cls=ChatDatabricks, endpoint=model, temperature=0.1, max_tokens=8192, max_retries=1, request_timeout=120)
 
     assembler = GenieContextAssembler(ws, warehouse_id, catalog, schema)

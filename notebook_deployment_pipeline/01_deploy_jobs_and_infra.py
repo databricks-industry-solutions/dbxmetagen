@@ -233,7 +233,7 @@ def build_metadata_generator_job():
         jp("domain_config_path", ""),
         jp("sample_size", var("sample_size", "5")),
         jp("include_lineage", var("include_lineage", "false")),
-        jp("model", var("model", "databricks-claude-sonnet-4-6")),
+        jp("model", var("model", "databricks-claude-sonnet-5-5")),
     ]
     base = {p.name: f"{{{{job.parameters.{p.name}}}}}" for p in params}
     tasks = [serverless_task("generate_metadata", "generate_metadata.py", base)]
@@ -262,7 +262,7 @@ def build_parallel_modes_job():
         jp("domain_config_path", ""),
         jp("sample_size", var("sample_size", "5")),
         jp("include_lineage", var("include_lineage", "false")),
-        jp("model", var("model", "databricks-claude-sonnet-4-6")),
+        jp("model", var("model", "databricks-claude-sonnet-5-5")),
     ]
     ref = lambda n: f"{{{{job.parameters.{n}}}}}"
     common = {
@@ -318,7 +318,7 @@ def build_analytics_pipeline_job():
         jp("ontology_bundle", var("ontology_bundle", "general")),
         jp("domain_config_path", ""),
         jp("incremental", var("incremental", "true")),
-        jp("model", var("model", "databricks-claude-sonnet-4-6")),
+        jp("model", var("model", "databricks-claude-sonnet-5-5")),
         jp("table_names", ""),
         jp("max_ai_candidates", var("max_ai_candidates", "200")),
         jp("rule_score_min_for_ai", var("rule_score_min_for_ai", "0.50")),
@@ -459,7 +459,7 @@ def build_metadata_serverless_job():
         jp("domain_config_path", ""),
         jp("sample_size", "50"),
         jp("include_lineage", var("include_lineage", "false")),
-        jp("model", var("model", "databricks-claude-sonnet-4-6")),
+        jp("model", var("model", "databricks-claude-sonnet-5-5")),
     ]
     ref = lambda n: f"{{{{job.parameters.{n}}}}}"
     base = {p.name: ref(p.name) for p in params}
@@ -496,7 +496,7 @@ def build_parallel_serverless_job():
         jp("domain_config_path", ""),
         jp("sample_size", var("sample_size", "5")),
         jp("include_lineage", var("include_lineage", "false")),
-        jp("model", var("model", "databricks-claude-sonnet-4-6")),
+        jp("model", var("model", "databricks-claude-sonnet-5-5")),
     ]
     ref = lambda n: f"{{{{job.parameters.{n}}}}}"
     common = {
