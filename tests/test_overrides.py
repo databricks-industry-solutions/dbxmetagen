@@ -1391,7 +1391,7 @@ class TestPreLLMExclusionWiring:
         )
 
         # Simulate 7 LLM-generated rows via a fake append_column_rows
-        def fake_append_column_rows(cfg, rows, ftn, resp, tok):
+        def fake_append_column_rows(cfg, rows, ftn, resp, tok, **kwargs):
             from pyspark.sql import Row
             for i in range(7):
                 rows.append(Row(table=ftn, tokenized_table=tok, ddl_type="column",
@@ -1465,7 +1465,7 @@ class TestPreLLMExclusionWiring:
             override_csv_path="overrides.csv",
         )
 
-        def fake_append_column_rows(cfg, rows, ftn, resp, tok):
+        def fake_append_column_rows(cfg, rows, ftn, resp, tok, **kwargs):
             from pyspark.sql import Row
             for i in range(3):
                 rows.append(Row(table=ftn, tokenized_table=tok, ddl_type="column",
