@@ -876,10 +876,15 @@ WHERE columns_missing > 0
 ORDER BY _updated_at DESC;
 ```
 
+Each row also carries the job's `run_id`. When the app tracks a generation run that finishes with
+failed or partial tables, it shows a notification listing them (including runs that finished in the
+last 24 hours while the app was closed). Failed tables (`status` starting with `Processing failed`)
+are reported the same way.
+
 **Fix:** re-run those tables. Failures like this are random, so a second run usually fills them.
-Smaller `columns_per_call` values make them less likely. To get notified, save the query above as a
-[Databricks SQL alert](https://docs.databricks.com/aws/en/sql/user/alerts/) that fires when it
-returns rows. Nothing is set up for you by default.
+Smaller `columns_per_call` values make them less likely. To get notified outside the app, save the
+query above as a [Databricks SQL alert](https://docs.databricks.com/aws/en/sql/user/alerts/) that
+fires when it returns rows. Nothing is set up for you by default.
 
 ### Known Limitations
 

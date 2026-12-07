@@ -1724,6 +1724,89 @@ def get_metadata_has_run():
     return {"has_run": len(rows) > 0}
 
 
+def _processing_issue_kind(status: Optional[str]) -> Optional[str]:
+    """Classify a table_processing_log status: 'failed', 'partial', or None (fine)."""
+    s = (status or "").strip()
+    if s.startswith("Processing failed"):
+        return "failed"
+    if s.startswith("Partial success"):
+        return "partial"
+    return None
+
+
+def _summarize_processing_issues(rows: list[dict]) -> list[dict]:
+    """Latest row per (table, mode) within one run, keeping only failed / partial ones.
+
+    A retried task logs the same table again in the same run, so a table that failed
+    on attempt 1 and succeeded on attempt 2 must not be reported.
+    """
+    latest: dict = {}
+    for r in rows:
+        key = (r.get("full_table_name"), r.get("mode"))
+        if key not in latest or str(r.get("_updated_at") or "") >= str(latest[key].get("_updated_at") or ""):
+            latest[key] = r
+    issues = []
+    for (table, mode), r in latest.items():
+        kind = _processing_issue_kind(r.get("status"))
+        if not kind:
+            continue
+
+        def _int(v):
+            try:
+                return int(v) if v not in (None, "") else None
+            except (TypeError, ValueError):
+                return None
+
+        issues.append({
+            "table": table,
+            "mode": mode,
+            "kind": kind,
+            "status": r.get("status"),
+            "columns_missing": _int(r.get("columns_missing")),
+            "columns_expected": _int(r.get("columns_expected")),
+            "missing_columns": r.get("missing_columns") or None,
+            "updated_at": r.get("_updated_at"),
+        })
+    issues.sort(key=lambda i: (i["kind"] != "failed", str(i["table"] or "")))
+    return issues
+
+
+@app.get("/api/metadata/processing-issues")
+def get_processing_issues(run_id: int):
+    return _processing_issues_for_run(run_id)
+
+
+def _processing_issues_for_run(run_id: int) -> dict:
+    """Failed and partially generated tables for one job run, from table_processing_log.
+
+    The app calls this when a generation run it is tracking finishes, so a run that
+    "succeeded" while some tables failed or lost columns to malformed model output
+    gets a visible notification. Rows are matched on the run_id the job stamps on
+    each log row. Returns supported=False (no error) when the log table doesn't
+    exist yet or predates the run_id column.
+    """
+    empty = {"run_id": run_id, "supported": False, "issues": [], "failed": 0, "partial": 0}
+    q = (
+        f"SELECT * FROM {fq('table_processing_log')} "
+        f"WHERE run_id = {_safe_sql_str(str(int(run_id)))}"
+    )
+    try:
+        rows = execute_sql(q)
+    except HTTPException as e:
+        detail = str(e.detail or "")
+        if e.status_code == 404 or "UNRESOLVED_COLUMN" in detail or "cannot be resolved" in detail:
+            return empty
+        raise
+    issues = _summarize_processing_issues(rows)
+    return {
+        "run_id": run_id,
+        "supported": True,
+        "issues": issues,
+        "failed": sum(1 for i in issues if i["kind"] == "failed"),
+        "partial": sum(1 for i in issues if i["kind"] == "partial"),
+    }
+
+
 @app.get("/api/metadata/knowledge-base")
 def get_knowledge_base(table_name: Optional[str] = None, schema_name: Optional[str] = None, limit: int = 100):
     _validate_filter(table_name, "table_name")

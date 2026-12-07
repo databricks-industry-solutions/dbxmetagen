@@ -3850,6 +3850,11 @@ def generate_and_persist_metadata(config: Any) -> None:
                     )
 
         finally:
+            # Tag the row with the job run so the app can show per-run notifications for
+            # failed / partial tables (jobs pass {{job.run_id}}; local runs get a UUID).
+            run_id = getattr(config, "run_id", None)
+            if log_dict and run_id:
+                log_dict.setdefault("run_id", str(run_id))
             try:
                 logger.debug("Writing to log table...")
                 write_to_log_table(

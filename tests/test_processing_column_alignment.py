@@ -336,7 +336,7 @@ class TestCoverageReachesProcessingLog:
             federation_mode=True, use_customer_context=False, allow_manual_override=False,
             control_table=None, mode="comment", apply_ddl=False, apply_tags=False,
             current_user="someone@example.com", catalog_name="cat", schema_name="out",
-            acro_content={},
+            acro_content={}, run_id="98765",
         )
         proc.generate_and_persist_metadata(cfg)
         return {d["full_table_name"]: d for d, _ in written}, {n for _, n in written}
@@ -351,6 +351,7 @@ class TestCoverageReachesProcessingLog:
         assert wide["status"].startswith("Partial success - 25 of 50 columns")
         assert wide["columns_missing"] == 25
         assert wide["columns_expected"] == 50
+        assert wide["run_id"] == "98765"
         # A table without coverage info (e.g. mocked) keeps the normal status, no fields.
         clean = logs["cat.sch.clean"]
         assert clean["status"] == "Table processed (DDL not applied - review mode)"
