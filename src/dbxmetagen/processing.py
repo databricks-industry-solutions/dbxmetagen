@@ -529,12 +529,16 @@ def append_domain_table_row(
     return rows
 
 
-def _resolve_column_content_pairs(response, full_table_name, source_columns):
+def _resolve_column_content_pairs(response, full_table_name, source_columns, issues=None):
     """
     Decide which (column_name, column_content) pairs to write for one LLM response.
 
     Returns a list of ``(column_name, content)`` tuples, or ``None`` to signal an
     unrecoverable mismatch (the caller must then write nothing for this response/chunk).
+
+    If ``issues`` (a list) is given, one record is appended per problem found, so the caller
+    can report dropped column metadata in ``table_processing_log`` (see
+    ``summarize_column_coverage``). Each record is ``{"reason", "detail", "dropped_columns"}``.
 
     Both ``response.columns`` and ``response.column_contents`` are model output; neither
     carries a column name of its own, so historically they were paired by POSITION -- a
@@ -552,6 +556,9 @@ def _resolve_column_content_pairs(response, full_table_name, source_columns):
     """
     returned_names = list(response.columns)
     contents = list(response.column_contents)
+    # When a whole chunk is refused, every column sent in it goes undocumented. Prefer the
+    # chunk's real column names; fall back to the names the model returned.
+    chunk_columns = list(source_columns) if source_columns else list(returned_names)
 
     if len(returned_names) != len(contents):
         logger.error(
@@ -560,6 +567,12 @@ def _resolve_column_content_pairs(response, full_table_name, source_columns):
             "wrote no column metadata for this chunk. Re-run to fill it.",
             full_table_name, len(returned_names), len(contents),
         )
+        if issues is not None:
+            issues.append({
+                "reason": "count_mismatch",
+                "detail": f"{len(returned_names)} names vs {len(contents)} descriptions",
+                "dropped_columns": chunk_columns,
+            })
         return None
 
     if len(set(returned_names)) != len(returned_names):
@@ -569,6 +582,12 @@ def _resolve_column_content_pairs(response, full_table_name, source_columns):
             "mapping. Wrote no column metadata for this chunk. Re-run to fill it.",
             dupes, full_table_name,
         )
+        if issues is not None:
+            issues.append({
+                "reason": "duplicate_names",
+                "detail": f"duplicate name(s): {', '.join(str(d) for d in dupes)}",
+                "dropped_columns": chunk_columns,
+            })
         return None
 
     # Safe now (equal length, unique names): the response's own name -> content map.
@@ -599,6 +618,12 @@ def _resolve_column_content_pairs(response, full_table_name, source_columns):
             "undocumented: %s. Re-run to fill them.",
             full_table_name, len(undescribed), undescribed,
         )
+        if issues is not None:
+            issues.append({
+                "reason": "undescribed",
+                "detail": f"{len(undescribed)} column(s) returned without a description",
+                "dropped_columns": list(undescribed),
+            })
     if phantom:
         logger.error(
             "%s: model returned %d name(s) that are not columns of the table: %s. "
@@ -609,12 +634,79 @@ def _resolve_column_content_pairs(response, full_table_name, source_columns):
     return pairs
 
 
+def summarize_column_coverage(
+    columns_expected: int, issues: List[Dict[str, Any]], max_names: int = 10
+) -> Dict[str, Any]:
+    """
+    Summarize how many columns sent to the model actually got metadata, for one table.
+
+    ``columns_expected`` is the number of columns sent to the model (columns excluded
+    before generation, e.g. by overrides, are not counted). ``issues`` are the records
+    collected by ``_resolve_column_content_pairs``.
+
+    Returns the extra ``table_processing_log`` fields. All values are non-null (ints and a
+    string) because the log writer infers its schema from a single row.
+    """
+    dropped: List[str] = []
+    seen = set()
+    for issue in issues:
+        for col_name in issue.get("dropped_columns", []):
+            if col_name not in seen:
+                seen.add(col_name)
+                dropped.append(col_name)
+
+    missing = len(dropped)
+    expected = int(columns_expected)
+    summary = ""
+    if issues:
+        summary = "; ".join(f"{i['reason']}: {i['detail']}" for i in issues)
+        if dropped:
+            names = ", ".join(str(c) for c in dropped[:max_names])
+            if missing > max_names:
+                names += f" (+{missing - max_names} more)"
+            summary += f" | missing: {names}"
+
+    return {
+        "columns_expected": expected,
+        "columns_written": max(expected - missing, 0),
+        "columns_missing": missing,
+        "column_issues": summary,
+    }
+
+
+def build_processing_status(
+    base_status: str,
+    coverage: Optional[Dict[str, Any]] = None,
+    ddl_status: Optional[str] = None,
+    mode: str = "comment",
+) -> str:
+    """
+    Build the ``table_processing_log`` status for a successfully processed table.
+
+    - Columns missing metadata (model output mismatch): ``Incomplete - ...``. It comes first
+      because a re-run fixes it.
+    - DDL apply failures: the existing ``Partial success - ...`` message.
+    - Neither: ``base_status`` unchanged.
+    """
+    parts = []
+    if coverage and coverage.get("columns_missing", 0) > 0:
+        what = "classifications" if mode == "pi" else "descriptions"
+        parts.append(
+            f"Incomplete - {coverage['columns_missing']} of {coverage['columns_expected']} "
+            f"columns missing {what} (model output mismatch); re-run to fill"
+        )
+    if ddl_status:
+        parts.append(ddl_status)
+    return "; ".join(parts) if parts else base_status
+
+
 def append_column_rows(
     config: MetadataConfig,
     rows: List[Row],
     full_table_name: str,
     response: Dict[str, Any],
     tokenized_full_table_name: str,
+    issues: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Row]:
     """
     Appends column rows to the list of rows.
@@ -623,6 +715,8 @@ def append_column_rows(
         rows (List[Row]): The list of rows to append to.
         full_table_name (str): The full name of the table.
         response (Dict[str, Any]): The response dictionary containing column information.
+        issues (list, optional): Collects records of column metadata dropped for this
+            response (see ``_resolve_column_content_pairs``).
 
     Returns:
         List[Row]: The updated list of rows with the new column rows appended.
@@ -652,7 +746,9 @@ def append_column_rows(
             logger.debug("Presidio parsing error details: %s", str(e)[:200])
 
     source_columns = getattr(response, "_source_columns", None)
-    pairs = _resolve_column_content_pairs(response, full_table_name, source_columns)
+    pairs = _resolve_column_content_pairs(
+        response, full_table_name, source_columns, issues=issues
+    )
     if pairs is None:
         # Unrecoverable mismatch (see _resolve_column_content_pairs): write nothing for this
         # chunk rather than misassign. Chunking makes this cost one chunk, not the whole table.
@@ -2562,7 +2658,9 @@ def check_token_length_against_num_words(prompt: str, config: MetadataConfig):
 
 
 def review_and_generate_metadata(
-    config: MetadataConfig, full_table_name: str
+    config: MetadataConfig,
+    full_table_name: str,
+    coverage: Optional[Dict[str, Any]] = None,
 ) -> Tuple[DataFrame, DataFrame]:
     """
     Reviews and generates metadata for a list of tables based on the mode.
@@ -2573,6 +2671,9 @@ def review_and_generate_metadata(
         table_names (str): A list of table names.
         model (str): model name
         mode (str): Mode to determine whether to process 'pi', 'comment', or 'domain'
+        coverage (dict, optional): ``{"expected": int, "issues": list}`` accumulator. When
+            given, counts the columns sent to the model and collects records of column
+            metadata dropped because of model output mismatches (comment and pi modes).
 
     Returns:
         Tuple[DataFrame, DataFrame]: DataFrames containing the generated metadata.
@@ -2599,8 +2700,14 @@ def review_and_generate_metadata(
             table_rows = append_table_row(
                 table_rows, full_table_name, response, tokenized_full_table_name
             )
+        extra = {}
+        if coverage is not None:
+            sent = getattr(response, "_source_columns", None) or list(response.columns)
+            coverage["expected"] += len(sent)
+            extra["issues"] = coverage["issues"]
         column_rows = append_column_rows(
-            config, column_rows, full_table_name, response, tokenized_full_table_name
+            config, column_rows, full_table_name, response, tokenized_full_table_name,
+            **extra,
         )
 
     # Inject synthetic rows for pre-LLM excluded override columns
@@ -2913,7 +3020,8 @@ def process_and_add_ddl(config: MetadataConfig, table_name: str) -> DataFrame:
     Returns:
         DataFrame: The unioned DataFrame with DDL statements added.
     """
-    column_df, table_df = review_and_generate_metadata(config, table_name)
+    coverage = {"expected": 0, "issues": []}
+    column_df, table_df = review_and_generate_metadata(config, table_name, coverage=coverage)
     column_df = split_and_hardcode_df(column_df, config)
     table_df = split_and_hardcode_df(table_df, config)
 
@@ -2945,6 +3053,12 @@ def process_and_add_ddl(config: MetadataConfig, table_name: str) -> DataFrame:
         print("[override] allow_manual_override=False, skipping overrides")
 
     dfs = add_ddl_to_dfs(config, table_df, column_df, table_name)
+    # Report column metadata dropped by model output mismatches, so the caller can record
+    # it in table_processing_log (comment and pi modes generate column metadata in chunks).
+    if config.mode in ("comment", "pi") and isinstance(dfs, dict):
+        dfs["_column_coverage"] = summarize_column_coverage(
+            coverage["expected"], coverage["issues"]
+        )
     return dfs
 
 
@@ -3700,14 +3814,20 @@ def generate_and_persist_metadata(config: Any) -> None:
                     else:
                         status = "Table processed (DDL not applied - review mode)"
 
+                ddl_status = None
                 if df and (config.apply_ddl or config.apply_tags) and "ddl_results" in df:
                     ddl_results = df["ddl_results"]
                     if ddl_results.get("failed_count", 0) > 0:
                         missing_tags = ddl_results.get("missing_tags", [])
                         if missing_tags:
-                            status = f"Partial success - Missing governance tags: {', '.join(missing_tags)}"
+                            ddl_status = f"Partial success - Missing governance tags: {', '.join(missing_tags)}"
                         else:
-                            status = f"Partial success - {ddl_results['failed_count']} DDL statements failed"
+                            ddl_status = f"Partial success - {ddl_results['failed_count']} DDL statements failed"
+
+                # Columns whose metadata was dropped (model output mismatch) make the table
+                # "Incomplete"; see build_processing_status.
+                coverage = df.get("_column_coverage") if isinstance(df, dict) else None
+                status = build_processing_status(status, coverage, ddl_status, mode=config.mode)
 
                 log_dict = {
                     "full_table_name": table,
@@ -3717,8 +3837,13 @@ def generate_and_persist_metadata(config: Any) -> None:
                     "apply_ddl": config.apply_ddl,
                     "_updated_at": str(datetime.now()),
                 }
+                if coverage:
+                    log_dict.update(coverage)
 
                 # Mark table as completed in control table
+                # TODO(review): an "Incomplete" table (coverage["columns_missing"] > 0) is
+                # still marked completed, so include_previously_failed_tables won't retry it.
+                # Should it call mark_table_failed(table, config, <reason>) instead?
                 if config.control_table:
                     mark_table_completed(table, config)
 

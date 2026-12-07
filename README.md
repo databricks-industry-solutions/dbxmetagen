@@ -855,6 +855,17 @@ run continues. See [Foundation Model API limits](https://docs.databricks.com/aws
 **Fix:** Ask your account team to raise the rate limits for the endpoint you're using. 
 Until then, run fewer jobs against the same endpoint at once and/or narrow the table scope.
 
+### `table_processing_log` shows `Incomplete - N of M columns missing descriptions`
+
+The model's response for one or more column batches didn't line up with the columns it was
+sent (for example, 25 column names but 24 descriptions). dbxmetagen won't guess which description
+belongs to which column, so it writes nothing for that batch. The other columns are written as
+usual. `columns_missing` and `column_issues` on the same row list what was dropped. This is more
+likely with a higher `columns_per_call` on wide tables.
+
+**Fix:** Re-run the table to fill the missing columns. If it keeps happening on wide tables,
+lower `columns_per_call`.
+
 ### Known Limitations
 
 - **`sample_size=0` degrades PI and domain quality.** With no row sampling, PI detection and domain

@@ -231,3 +231,180 @@ class TestSourceColumnsPrivateAttr:
         )
         r._source_columns = ["c1"]
         assert r._source_columns == ["c1"]
+
+
+# --------------------------------------------------------------------------- #
+# Dropped-column reporting -> table_processing_log (column coverage)
+# --------------------------------------------------------------------------- #
+class TestDroppedColumnIssues:
+    """_resolve_column_content_pairs records what it dropped when given an `issues` list."""
+
+    def test_count_mismatch_records_whole_chunk(self, proc_mod):
+        proc, _ = proc_mod
+        real = [f"c{i}" for i in range(25)]
+        resp = _Resp(real, [f"d{i}" for i in range(24)], source_columns=real)  # 25 vs 24
+        issues = []
+        assert proc._resolve_column_content_pairs(resp, "cat.sch.t", real, issues=issues) is None
+        assert issues == [{
+            "reason": "count_mismatch",
+            "detail": "25 names vs 24 descriptions",
+            "dropped_columns": real,
+        }]
+
+    def test_duplicate_names_records_whole_chunk(self, proc_mod):
+        proc, _ = proc_mod
+        real = ["a", "b", "c"]
+        resp = _Resp(["a", "a", "b"], ["d0", "d1", "d2"], source_columns=real)
+        issues = []
+        assert proc._resolve_column_content_pairs(resp, "cat.sch.t", real, issues=issues) is None
+        assert len(issues) == 1
+        assert issues[0]["reason"] == "duplicate_names"
+        assert issues[0]["dropped_columns"] == real
+
+    def test_mismatch_without_source_columns_uses_returned_names(self, proc_mod):
+        proc, _ = proc_mod
+        resp = _Resp(["x", "y", "z"], ["dx", "dy"], source_columns=None)
+        issues = []
+        proc._resolve_column_content_pairs(resp, "cat.sch.t", None, issues=issues)
+        assert issues[0]["dropped_columns"] == ["x", "y", "z"]
+
+    def test_undescribed_records_only_missing_columns(self, proc_mod):
+        proc, _ = proc_mod
+        real = ["a", "b", "c"]
+        resp = _Resp(["a", "c"], ["da", "dc"], source_columns=real)
+        issues = []
+        pairs = proc._resolve_column_content_pairs(resp, "cat.sch.t", real, issues=issues)
+        assert pairs == [("a", "da"), ("c", "dc")]
+        assert issues == [{
+            "reason": "undescribed",
+            "detail": "1 column(s) returned without a description",
+            "dropped_columns": ["b"],
+        }]
+
+    def test_happy_path_records_nothing(self, proc_mod):
+        proc, _ = proc_mod
+        real = ["a", "b"]
+        issues = []
+        proc._resolve_column_content_pairs(
+            _Resp(real, ["da", "db"], source_columns=real), "cat.sch.t", real, issues=issues
+        )
+        assert issues == []
+
+    def test_append_column_rows_forwards_issues(self, proc_mod, base_config_kwargs):
+        proc, _ = proc_mod
+        cfg = _cfg(base_config_kwargs, mode="comment")
+        resp = _Resp(["a", "b"], ["da"], source_columns=["a", "b"])
+        issues = []
+        assert proc.append_column_rows(cfg, [], "cat.sch.t", resp, "cat.sch.t", issues=issues) == []
+        assert issues[0]["reason"] == "count_mismatch"
+        assert issues[0]["dropped_columns"] == ["a", "b"]
+
+
+class TestSummarizeColumnCoverage:
+    def test_no_issues(self, proc_mod):
+        proc, _ = proc_mod
+        assert proc.summarize_column_coverage(413, []) == {
+            "columns_expected": 413,
+            "columns_written": 413,
+            "columns_missing": 0,
+            "column_issues": "",
+        }
+
+    def test_benchmark_repro_one_chunk_of_25_dropped(self, proc_mod):
+        """The 413-column benchmark run: first chunk of 25 returned 25 names / 24 descriptions."""
+        proc, _ = proc_mod
+        chunk = [f"col_{i:02d}" for i in range(25)]
+        issues = [{"reason": "count_mismatch", "detail": "25 names vs 24 descriptions",
+                   "dropped_columns": chunk}]
+        out = proc.summarize_column_coverage(413, issues)
+        assert out["columns_expected"] == 413
+        assert out["columns_written"] == 388
+        assert out["columns_missing"] == 25
+        assert out["column_issues"].startswith("count_mismatch: 25 names vs 24 descriptions")
+        assert "missing: col_00, col_01" in out["column_issues"]
+        assert out["column_issues"].endswith("(+15 more)")
+
+    def test_columns_counted_once_across_issues(self, proc_mod):
+        proc, _ = proc_mod
+        issues = [
+            {"reason": "undescribed", "detail": "1 column(s)", "dropped_columns": ["a"]},
+            {"reason": "count_mismatch", "detail": "2 names vs 1 descriptions",
+             "dropped_columns": ["a", "b"]},
+        ]
+        out = proc.summarize_column_coverage(10, issues)
+        assert out["columns_missing"] == 2
+        assert out["columns_written"] == 8
+
+    def test_values_are_never_null(self, proc_mod):
+        """The log writer infers the schema from one row; None values would break it."""
+        proc, _ = proc_mod
+        out = proc.summarize_column_coverage(0, [])
+        assert all(v is not None for v in out.values())
+
+
+class TestBuildProcessingStatus:
+    BASE = "Table processed (DDL not applied - review mode)"
+
+    def test_complete_keeps_base_status(self, proc_mod):
+        proc, _ = proc_mod
+        cov = proc.summarize_column_coverage(10, [])
+        assert proc.build_processing_status(self.BASE, cov) == self.BASE
+
+    def test_no_coverage_keeps_base_status(self, proc_mod):
+        proc, _ = proc_mod
+        assert proc.build_processing_status(self.BASE, None) == self.BASE
+
+    def test_missing_columns_is_incomplete(self, proc_mod):
+        proc, _ = proc_mod
+        cov = {"columns_expected": 413, "columns_written": 388, "columns_missing": 25,
+               "column_issues": "..."}
+        assert proc.build_processing_status(self.BASE, cov) == (
+            "Incomplete - 25 of 413 columns missing descriptions "
+            "(model output mismatch); re-run to fill"
+        )
+
+    def test_pi_mode_says_classifications(self, proc_mod):
+        proc, _ = proc_mod
+        cov = {"columns_expected": 10, "columns_written": 7, "columns_missing": 3,
+               "column_issues": "..."}
+        assert "missing classifications" in proc.build_processing_status(self.BASE, cov, mode="pi")
+
+    def test_ddl_failure_only_unchanged_behavior(self, proc_mod):
+        proc, _ = proc_mod
+        cov = proc.summarize_column_coverage(10, [])
+        ddl = "Partial success - 3 DDL statements failed"
+        assert proc.build_processing_status("Table processed", cov, ddl) == ddl
+
+    def test_incomplete_and_ddl_failure_combined(self, proc_mod):
+        proc, _ = proc_mod
+        cov = {"columns_expected": 10, "columns_written": 8, "columns_missing": 2,
+               "column_issues": "..."}
+        ddl = "Partial success - 3 DDL statements failed"
+        assert proc.build_processing_status("Table processed", cov, ddl) == (
+            "Incomplete - 2 of 10 columns missing descriptions (model output mismatch); "
+            "re-run to fill; Partial success - 3 DDL statements failed"
+        )
+
+
+class TestReviewAndGenerateMetadataCoverage:
+    def test_counts_sent_columns_and_collects_issues(
+        self, proc_mod, base_config_kwargs, monkeypatch
+    ):
+        proc, _ = proc_mod
+        cfg = _cfg({**base_config_kwargs, "allow_manual_override": False}, mode="comment")
+        ok = _Resp(["a", "b"], ["da", "db"], source_columns=["a", "b"])
+        bad = _Resp(["c", "d", "e"], ["dc", "dd"], source_columns=["c", "d", "e"])  # 3 vs 2
+        monkeypatch.setattr(proc, "get_generated_metadata", lambda config, t: [ok, bad])
+        monkeypatch.setattr(proc, "append_table_row", lambda rows, *a, **k: rows)
+        monkeypatch.setattr(proc, "replace_catalog_name", lambda config, t: t)
+        monkeypatch.setattr(proc, "rows_to_df", lambda rows, config: rows)
+        monkeypatch.setattr(proc, "Row", lambda **kw: kw)
+
+        coverage = {"expected": 0, "issues": []}
+        column_rows, _ = proc.review_and_generate_metadata(cfg, "cat.sch.t", coverage=coverage)
+
+        assert coverage["expected"] == 5
+        assert [i["reason"] for i in coverage["issues"]] == ["count_mismatch"]
+        assert [r["column_name"] for r in column_rows] == ["a", "b"]
+        summary = proc.summarize_column_coverage(coverage["expected"], coverage["issues"])
+        assert (summary["columns_written"], summary["columns_missing"]) == (2, 3)
