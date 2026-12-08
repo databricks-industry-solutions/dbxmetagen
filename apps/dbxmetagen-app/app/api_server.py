@@ -114,11 +114,15 @@ def invalidate_query_caches():
     with _sl_context_lock:
         _sl_context_cache.clear()
 
-_LLM_MODEL = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-4-6")
-_AVAILABLE_MODELS = [
+_LLM_MODEL = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-5-5")
+# The configured model is always listed first, so the model picker can never show a
+# different model than the one a job is submitted with. databricks-claude-sonnet-4-6 stays selectable.
+_AVAILABLE_MODELS = list(dict.fromkeys([
+    _LLM_MODEL,
+    "databricks-claude-sonnet-5-5",
     "databricks-claude-sonnet-4-6",
     "databricks-gpt-oss-120b",
-]
+]))
 
 # Serving-endpoint names are a constrained identifier charset (letters, digits,
 # and _ . -). AI_QUERY's first arg is a literal that CANNOT be a bind parameter,
@@ -6067,6 +6071,7 @@ async def ontology_builder_validate(request: Request):
 def ontology_builder_suggest(req: _OntologyBuilderSuggestReq):
     """Use LLM to suggest entity types given tables and a domain."""
     from databricks_langchain import ChatDatabricks
+    from dbxmetagen.llm_compat import chat_model
 
     table_context = ", ".join(req.tables[:20]) if req.tables else "no specific tables"
     existing = ", ".join(req.existing_entities) if req.existing_entities else "none"
@@ -6087,7 +6092,7 @@ For each entity, provide:
 
 Return ONLY a JSON array of objects with these fields. Suggest 5-8 entities."""
 
-    llm = ChatDatabricks(endpoint=req.model_endpoint, temperature=0.7, max_tokens=2048)
+    llm = chat_model(cls=ChatDatabricks, endpoint=req.model_endpoint, temperature=0.7, max_tokens=2048)
     response = llm.invoke(prompt)
     parsed = json.loads(_strip_llm_fences(response.content))
     if not isinstance(parsed, list):
@@ -6101,6 +6106,7 @@ Return ONLY a JSON array of objects with these fields. Suggest 5-8 entities."""
 def ontology_builder_suggest_relationships(req: _OntologyBuilderSuggestRelsReq):
     """Use LLM to suggest relationships between existing entity types."""
     from databricks_langchain import ChatDatabricks
+    from dbxmetagen.llm_compat import chat_model
 
     entity_list = ", ".join(req.entities)
     table_context = ", ".join(req.tables[:20]) if req.tables else "no specific tables"
@@ -6124,7 +6130,7 @@ For each relationship, provide:
 
 Return ONLY a JSON array of objects. Suggest 4-8 relationships."""
 
-    llm = ChatDatabricks(endpoint=req.model_endpoint, temperature=0.7, max_tokens=2048)
+    llm = chat_model(cls=ChatDatabricks, endpoint=req.model_endpoint, temperature=0.7, max_tokens=2048)
     response = llm.invoke(prompt)
     parsed = json.loads(_strip_llm_fences(response.content))
     if not isinstance(parsed, list):
@@ -6139,6 +6145,7 @@ Return ONLY a JSON array of objects. Suggest 4-8 relationships."""
 def ontology_builder_suggest_properties(req: _OntologyBuilderSuggestPropsReq):
     """Use LLM to suggest properties for a specific entity type."""
     from databricks_langchain import ChatDatabricks
+    from dbxmetagen.llm_compat import chat_model
 
     table_context = ", ".join(req.tables[:20]) if req.tables else "no specific tables"
     existing = ", ".join(req.existing_properties) if req.existing_properties else "none"
@@ -6167,7 +6174,7 @@ If kind is object_property, also include:
 
 Return ONLY a JSON array of objects. Suggest 5-8 properties."""
 
-    llm = ChatDatabricks(endpoint=req.model_endpoint, temperature=0.7, max_tokens=2048)
+    llm = chat_model(cls=ChatDatabricks, endpoint=req.model_endpoint, temperature=0.7, max_tokens=2048)
     response = llm.invoke(prompt)
     parsed = json.loads(_strip_llm_fences(response.content))
     if not isinstance(parsed, list):
@@ -12235,6 +12242,7 @@ def update_definition_field(definition_id: str, req: UpdateFieldRequest):
 def _cluster_tables_into_themes(table_identifiers: list[str], model_endpoint: str) -> list[dict]:
     """Phase 1: Cluster tables into themes using only names + descriptions (lightweight)."""
     from databricks_langchain import ChatDatabricks
+    from dbxmetagen.llm_compat import chat_model
 
     table_list = ", ".join(f"'{t}'" for t in table_identifiers)
     rows = execute_sql(
@@ -12255,7 +12263,7 @@ Tables:
 Return ONLY a JSON array of objects with keys "theme" (short name) and "tables" (list of short table names exactly as shown above, without dots).
 Example: [{{"theme": "Patient Demographics", "tables": ["dim_patient", "dim_address"]}}, ...]"""
 
-    llm = ChatDatabricks(endpoint=model_endpoint, temperature=0.3, max_tokens=1024)
+    llm = chat_model(cls=ChatDatabricks, endpoint=model_endpoint, temperature=0.3, max_tokens=1024)
     response = llm.invoke(prompt)
     content = response.content.strip()
     if content.startswith("```"):
@@ -12292,6 +12300,7 @@ def _generate_questions_for_theme(
     """Generate questions for a single theme's table set using full context assembly."""
     from dbxmetagen.genie.context import GenieContextAssembler
     from databricks_langchain import ChatDatabricks
+    from dbxmetagen.llm_compat import chat_model
 
     wh = os.environ.get("WAREHOUSE_ID", "")
     ws = _get_effective_client()
@@ -12336,7 +12345,7 @@ Generate exactly {count} questions that a BUSINESS USER would naturally ask. Rul
 {existing_block}
 Return ONLY a JSON array of strings, no other text."""
 
-    llm = ChatDatabricks(endpoint=model_endpoint, temperature=0.7, max_tokens=2048)
+    llm = chat_model(cls=ChatDatabricks, endpoint=model_endpoint, temperature=0.7, max_tokens=2048)
     response = llm.invoke(prompt)
     content = response.content.strip()
     if content.startswith("```"):
@@ -12423,6 +12432,7 @@ def _generate_questions_single(req: SuggestQuestionsRequest):
     """Original single-call path for <= 20 tables."""
     from dbxmetagen.genie.context import GenieContextAssembler
     from databricks_langchain import ChatDatabricks
+    from dbxmetagen.llm_compat import chat_model
 
     wh = os.environ.get("WAREHOUSE_ID", "")
     ws = _get_effective_client()
@@ -12510,7 +12520,7 @@ Generate exactly {req.count} questions that a BUSINESS USER would naturally ask.
 {existing_block}
 Return ONLY a JSON array of strings, no other text."""
 
-    llm = ChatDatabricks(endpoint=req.model_endpoint, temperature=0.7, max_tokens=2048)
+    llm = chat_model(cls=ChatDatabricks, endpoint=req.model_endpoint, temperature=0.7, max_tokens=2048)
     response = llm.invoke(prompt)
     content = response.content.strip()
     if content.startswith("```"):
@@ -13293,8 +13303,10 @@ def genie_enrich_description(req: GenieEnrichDescriptionRequest):
     existing = req.existing_description or "(none)"
 
     from databricks_langchain import ChatDatabricks
-    model = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-4-6")
-    llm = ChatDatabricks(endpoint=model, temperature=0.1, max_tokens=2048, max_retries=1, request_timeout=60)
+
+    from dbxmetagen.llm_compat import chat_model
+    model = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-5-5")
+    llm = chat_model(cls=ChatDatabricks, endpoint=model, temperature=0.1, max_tokens=2048, max_retries=1, request_timeout=60)
     messages = [
         {"role": "system", "content": (
             "You write concise, Genie-optimized table descriptions for Databricks Genie Spaces. "
@@ -13951,7 +13963,8 @@ def genie_analyze(req: GenieAnalyzeRequest):
     if sample_q_texts:
         try:
             from databricks_langchain import ChatDatabricks
-            llm = ChatDatabricks(endpoint=req.model_endpoint, temperature=0.0, max_tokens=4096, max_retries=1, request_timeout=120)
+            from dbxmetagen.llm_compat import chat_model
+            llm = chat_model(cls=ChatDatabricks, endpoint=req.model_endpoint, temperature=0.0, max_tokens=4096, max_retries=1, request_timeout=120)
 
             join_graph = []
             for j in joins:
@@ -14034,7 +14047,8 @@ def genie_analyze(req: GenieAnalyzeRequest):
                 assembler = GenieContextAssembler(ws, wh, cat, sch)
                 ctx = assembler.assemble(req.table_identifiers)
                 from databricks_langchain import ChatDatabricks
-                llm2 = ChatDatabricks(endpoint=req.model_endpoint, temperature=0.1, max_tokens=4096, max_retries=1, request_timeout=120)
+                from dbxmetagen.llm_compat import chat_model
+                llm2 = chat_model(cls=ChatDatabricks, endpoint=req.model_endpoint, temperature=0.1, max_tokens=4096, max_retries=1, request_timeout=120)
                 space_summary = json.dumps({
                     "analytical_tables": analytical_tables,
                     "document_tables": doc_tables,
@@ -14998,6 +15012,7 @@ def suggest_kpis(req: KpiSuggestRequest):
         raise HTTPException(500, detail="WAREHOUSE_ID not configured")
     from dbxmetagen.genie.context import GenieContextAssembler
     from databricks_langchain import ChatDatabricks
+    from dbxmetagen.llm_compat import chat_model
 
     ws = _get_effective_client()
     assembler = GenieContextAssembler(ws, wh, CATALOG, SCHEMA)
@@ -15071,7 +15086,7 @@ For each KPI provide:
 
 Return ONLY a JSON array of objects with keys: name, description, formula, domain, source_table. No other text."""
 
-    llm = ChatDatabricks(endpoint=req.model_endpoint, temperature=0.6, max_tokens=4096)
+    llm = chat_model(cls=ChatDatabricks, endpoint=req.model_endpoint, temperature=0.6, max_tokens=4096)
     response = llm.invoke(prompt)
     content = response.content.strip()
     if content.startswith("```"):
@@ -15116,7 +15131,7 @@ For each KPI, respond with a JSON array of objects:
   {{"name": "...", "verdict": "correct" | "questionable" | "wrong", "reason": "brief explanation if not correct"}}
 Return ONLY the JSON array."""
         try:
-            review_llm = ChatDatabricks(endpoint=req.model_endpoint, temperature=0.0, max_tokens=2048)
+            review_llm = chat_model(cls=ChatDatabricks, endpoint=req.model_endpoint, temperature=0.0, max_tokens=2048)
             review_resp = review_llm.invoke(review_prompt)
             review_text = review_resp.content.strip()
             if review_text.startswith("```"):
@@ -15157,6 +15172,7 @@ def _suggest_business_context_impl(req: SuggestBusinessContextRequest):
     """Testable core of suggest_business_context (the route decorator is a no-op
     mock under the test harness, so logic lives here to be called directly)."""
     from databricks_langchain import ChatDatabricks
+    from dbxmetagen.llm_compat import chat_model
 
     tables = [t.strip() for t in (req.table_identifiers or []) if t and t.strip()]
     if not tables:
@@ -15223,7 +15239,7 @@ TABLE DESCRIPTIONS:
 Return ONLY the paragraph text."""
 
     try:
-        llm = ChatDatabricks(endpoint=req.model_endpoint, temperature=0.3, max_tokens=512)
+        llm = chat_model(cls=ChatDatabricks, endpoint=req.model_endpoint, temperature=0.3, max_tokens=512)
         text = (llm.invoke(prompt).content or "").strip()
     except Exception as e:
         logger.warning("suggest-business-context: LLM call failed: %s", e)

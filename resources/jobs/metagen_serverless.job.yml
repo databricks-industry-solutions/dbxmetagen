@@ -62,7 +62,7 @@ resources:
         - name: include_lineage
           default: "false"
         - name: model
-          default: "databricks-claude-sonnet-4-6"
+          default: ${var.model}
         - name: spacy_model_names
           default: ${var.spacy_model_names}
         - name: comment_style
@@ -77,6 +77,7 @@ resources:
           notebook_task:
             notebook_path: ../../notebooks/generate_metadata.py
             base_parameters:
+              task_owner: "{{job.run_id}}_{{task.name}}"
               mode: "{{job.parameters.mode}}"
               include_existing_table_comment: "{{job.parameters.include_existing_table_comment}}"
               table_names: "{{job.parameters.table_names}}"

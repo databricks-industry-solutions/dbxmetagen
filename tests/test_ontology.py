@@ -235,8 +235,8 @@ class TestEntityDiscoverer:
         assert 0 < confidence < 1.0
     
     def test_default_classification_model(self):
-        """Default classification model should be claude-sonnet-4-6."""
-        assert DEFAULT_CLASSIFICATION_MODEL == "databricks-claude-sonnet-4-6"
+        """Default classification model should be claude-sonnet-5-5."""
+        assert DEFAULT_CLASSIFICATION_MODEL == "databricks-claude-sonnet-5-5"
 
     def test_model_endpoint_from_config(self):
         """Discoverer should read classification_model from validation config."""
@@ -2014,7 +2014,7 @@ class TestClassificationModelConsolidation:
 
     def test_constant_is_claude_sonnet(self):
         from dbxmetagen.config import DEFAULT_CLASSIFICATION_MODEL
-        assert DEFAULT_CLASSIFICATION_MODEL == "databricks-claude-sonnet-4-6"
+        assert DEFAULT_CLASSIFICATION_MODEL == "databricks-claude-sonnet-5-5"
 
 
 # ======================================================================

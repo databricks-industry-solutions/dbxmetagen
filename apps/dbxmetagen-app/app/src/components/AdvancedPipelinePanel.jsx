@@ -83,7 +83,7 @@ export default function AdvancedPipelinePanel({
   // flags sent to the pipeline — the same source the old Generate Metadata form
   // used, so relocating the controls doesn't change what the job runs with.
   const [config, setConfig] = useState({
-    model: 'databricks-claude-sonnet-4-6',
+    model: 'databricks-claude-sonnet-5-5',
     sample_size: 5,
     use_kb_comments: false,
     use_customer_context: false,

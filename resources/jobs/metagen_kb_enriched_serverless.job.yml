@@ -58,7 +58,7 @@ resources:
         - name: include_lineage
           default: "false"
         - name: model
-          default: "databricks-claude-sonnet-4-6"
+          default: ${var.model}
         - name: spacy_model_names
           default: ${var.spacy_model_names}
         - name: comment_style
@@ -75,6 +75,8 @@ resources:
           notebook_task:
             notebook_path: ../../notebooks/generate_metadata.py
             base_parameters:
+              task_owner: "{{job.run_id}}_{{task.name}}"
+              concurrent_modes: "true"
               mode: "comment"
               include_existing_table_comment: "{{job.parameters.include_existing_table_comment}}"
               table_names: "{{job.parameters.table_names}}"
@@ -134,6 +136,8 @@ resources:
           notebook_task:
             notebook_path: ../../notebooks/generate_metadata.py
             base_parameters:
+              task_owner: "{{job.run_id}}_{{task.name}}"
+              concurrent_modes: "true"
               mode: "pi"
               table_names: "{{job.parameters.table_names}}"
               catalog_name: "{{job.parameters.catalog_name}}"
@@ -167,6 +171,8 @@ resources:
           notebook_task:
             notebook_path: ../../notebooks/generate_metadata.py
             base_parameters:
+              task_owner: "{{job.run_id}}_{{task.name}}"
+              concurrent_modes: "true"
               mode: "domain"
               table_names: "{{job.parameters.table_names}}"
               catalog_name: "{{job.parameters.catalog_name}}"

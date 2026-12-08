@@ -20,6 +20,8 @@ from contextlib import nullcontext
 from typing import Dict, List, Optional
 
 from databricks_langchain import ChatDatabricks
+
+from dbxmetagen.llm_compat import chat_model
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from agent.metadata_tools import (
@@ -35,7 +37,7 @@ from agent.tracing import trace, ensure_mlflow_context, get_mlflow, maybe_span, 
 
 logger = logging.getLogger(__name__)
 
-MODEL = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-4-6")
+MODEL = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-5-5")
 TOOL_TIMEOUT = 30  # hard timeout per tool call (seconds)
 
 _local = threading.local()
@@ -66,7 +68,8 @@ def _llm():
     if _cached_llm is None:
         with _cache_lock:
             if _cached_llm is None:
-                _cached_llm = ChatDatabricks(
+                _cached_llm = chat_model(
+                    cls=ChatDatabricks,
                     endpoint=MODEL, temperature=0,
                     max_retries=1, request_timeout=120,
                 )

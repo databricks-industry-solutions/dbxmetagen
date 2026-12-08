@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service.sql import Format, Disposition
 from databricks_langchain import ChatDatabricks
+from dbxmetagen.llm_compat import chat_model
 
 try:
     import mlflow
@@ -519,7 +520,7 @@ def run_genie_agent(
     warehouse_id: str,
     context: Dict[str, Any],
     progress_queue: queue.Queue,
-    model_endpoint: str = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-4-6"),
+    model_endpoint: str = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-5-5"),
     refinement_feedback: Optional[str] = None,
     prior_result: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
@@ -556,7 +557,8 @@ def run_genie_agent(
     # surfaced as a quality warning so the truncation isn't silent.
     instructions_truncated = 0
 
-    llm = ChatDatabricks(
+    llm = chat_model(
+        cls=ChatDatabricks,
         endpoint=model_endpoint, temperature=0.1, max_tokens=16384,
         max_retries=1, request_timeout=300,
     )

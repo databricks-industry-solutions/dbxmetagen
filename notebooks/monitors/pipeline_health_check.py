@@ -48,7 +48,7 @@ try:
     else:
         union_sql = " UNION ALL ".join(
             f"""
-            SELECT table_name, _status, _run_id, _task_id, _updated_at,
+            SELECT table_name, _status, _run_id, _claimed_by, _updated_at,
                    ROUND((unix_timestamp(current_timestamp()) - unix_timestamp(_updated_at)) / 60, 1) AS minutes_stuck
             FROM {fq}.{ct}
             WHERE _status = 'in_progress'

@@ -136,37 +136,42 @@ def get_job_context(job_id, dbutils_instance=None):
         return None
 
 
-def get_task_id(dbutils_instance=None):
-    """Get task run ID from Databricks context for concurrent task identification.
-    
-    Returns a unique identifier for this task execution, used for table claiming
-    in concurrent processing scenarios.
-    
-    For job tasks: returns taskRunId (unique per task execution)
-    For interactive runs: returns current_user (allows self-reclaim of abandoned tables)
+def get_task_id(dbutils_instance=None, task_owner=None):
+    """Claim-owner id for this task run, used to claim tables in the control table.
+
+    Resolution order:
+    1. ``task_owner``: the ``task_owner`` notebook parameter. Job tasks pass
+       ``{{job.run_id}}_{{task.name}}``, which resolves on classic and serverless and
+       stays the same across task retries, so a retried task can reclaim its own tables.
+    2. Notebook context: ``tags.taskRunId`` / ``tags.multitaskParentRunId`` (older
+       runtimes), then ``attributes.currentRunId`` / ``attributes.multitaskParentRunId``
+       (current runtimes put run ids under ``attributes`` and leave ``tags`` empty).
+
+    Returns None when none resolve (an interactive notebook run); table claiming is then
+    skipped, which is only safe when no other run processes the same tables and mode.
     """
+    owner = (task_owner or "").strip()
+    if owner and "{{" not in owner:
+        return owner
     try:
         if dbutils_instance:
-            context_json = (
+            context = json.loads(
                 dbutils_instance.notebook.entry_point.getDbutils()
                 .notebook()
                 .getContext()
                 .safeToJson()
             )
-            context = json.loads(context_json)
-            # Try taskRunId first (available in job tasks)
-            task_run_id = context.get("tags", {}).get("taskRunId")
+            tags = context.get("tags", {}) or {}
+            attrs = context.get("attributes", {}) or {}
+            task_run_id = tags.get("taskRunId") or attrs.get("currentRunId")
             if task_run_id:
-                return task_run_id
-            # Fallback to multitaskParentRunId if available
-            parent_run_id = context.get("tags", {}).get("multitaskParentRunId")
+                return str(task_run_id)
+            parent_run_id = tags.get("multitaskParentRunId") or attrs.get("multitaskParentRunId")
             if parent_run_id:
                 return f"{parent_run_id}_interactive"
-        # No taskRunId or multitaskParentRunId -- not a concurrent job task
-        return None
     except Exception as e:
         print(f"Error getting task ID: {e}")
-        return None
+    return None
 
 
 def setup_widgets(dbutils):
@@ -175,6 +180,9 @@ def setup_widgets(dbutils):
         "cleanup_control_table", "false", ["true", "false"], "Cleanup Control Table"
     )
     dbutils.widgets.dropdown("mode", "comment", ["comment", "pi", "domain"], "Mode")
+    # Claim owner for the control table; job tasks pass {{job.run_id}}_{{task.name}}.
+    dbutils.widgets.text("task_owner", "", "Task owner (set by jobs)")
+    dbutils.widgets.dropdown("concurrent_modes", "false", ["true", "false"], "Concurrent modes (set by jobs)")
     dbutils.widgets.text("env", "", "Environment")
     dbutils.widgets.text("catalog_name", "", "Output Catalog Name (required)")
     dbutils.widgets.text("schema_name", "", "Output Schema Name")
@@ -327,12 +335,26 @@ def setup_notebook_variables(dbutils):
     except Exception:
         notebook_variables = {}
     job_id = get_job_context(job_id, dbutils)
-    task_id = get_task_id(dbutils)
+    try:
+        task_owner = dbutils.widgets.get("task_owner")
+    except Exception:
+        task_owner = None
+    task_id = get_task_id(dbutils, task_owner=task_owner)
+    if not task_id:
+        print(
+            "WARNING: no task owner resolved, so control-table claims are off for this run. "
+            "That is fine for a single interactive run; concurrent runs on the same tables "
+            "and mode could process a table twice."
+        )
     current_user = get_current_user(dbutils_instance=dbutils)
     notebook_path = get_notebook_path(dbutils)
     notebook_variables["job_id"] = job_id
     notebook_variables["run_id"] = run_id
     notebook_variables["task_id"] = task_id
+    try:
+        notebook_variables["concurrent_modes"] = dbutils.widgets.get("concurrent_modes")
+    except Exception:
+        notebook_variables["concurrent_modes"] = "false"
     notebook_variables["current_user"] = current_user
     notebook_variables["notebook_path"] = notebook_path
 

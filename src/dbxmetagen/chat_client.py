@@ -148,12 +148,19 @@ def _get_chat_llm(endpoint, temperature, max_tokens, max_retries):
     now = time.monotonic()
     entry = _LLM_CACHE.get(key)
     if entry is None or now - entry["created"] > _LLM_CACHE_TTL_SECONDS:
-        llm = ChatDatabricks(
+        from dbxmetagen.llm_compat import _compat_class, supports_forced_tools
+
+        # Compat subclass omits parameters an endpoint rejects (temperature on
+        # Claude 5.x). A patched/stubbed ChatDatabricks (tests) is used as-is.
+        cls = _compat_class(ChatDatabricks) if isinstance(ChatDatabricks, type) else ChatDatabricks
+        llm = cls(
             endpoint=endpoint, temperature=temperature,
             max_tokens=max_tokens, max_retries=max_retries,
         )
         # json_only survives client refresh: endpoint capability doesn't change.
-        json_only = bool(entry and entry["json_only"])
+        # Endpoints known to reject forced tool use start in JSON mode, so they
+        # never pay a failed with_structured_output round trip.
+        json_only = bool(entry and entry["json_only"]) or not supports_forced_tools(endpoint)
         entry = {"llm": llm, "created": now, "json_only": json_only}
         _LLM_CACHE[key] = entry
     return entry["llm"], entry
@@ -200,7 +207,9 @@ def invoke_structured(
             return llm.with_structured_output(response_model).invoke(messages)
         except Exception as e:  # noqa: BLE001 -- any failure falls back to JSON mode
             exc = e
-        if _is_tool_capability_error(exc):
+        from dbxmetagen.llm_compat import note_error, supports_forced_tools
+        note_error(endpoint, exc)
+        if _is_tool_capability_error(exc) or not supports_forced_tools(endpoint):
             # Remember it: every later call to this endpoint would fail the same way
             # and pay for a wasted round trip before the fallback.
             entry["json_only"] = True
@@ -218,13 +227,9 @@ def invoke_structured(
     raw = llm.invoke(msgs)
     finish_reason = _extract_finish_reason(raw)
     content = raw.content if hasattr(raw, "content") else str(raw)
-    if isinstance(content, list):
-        text = "\n".join(
-            part["text"] if isinstance(part, dict) and "text" in part else str(part)
-            for part in content
-        )
-    else:
-        text = str(content)
+    from dbxmetagen.llm_compat import message_text
+    # message_text drops "reasoning" parts that reasoning-capable models return.
+    text = message_text(content)
 
     # Classify the failure by finish_reason BEFORE attempting the parse, so a
     # retryable truncation/empty response isn't misreported as unparseable.
@@ -338,13 +343,24 @@ class DatabricksClient(ChatClient):
     ) -> ChatCompletion:
         """Create a chat completion using OpenAI client with Databricks endpoint."""
 
-        response = self.openai_client.chat.completions.create(
-            messages=messages,
-            model=model,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            **kwargs,
-        )
+        from dbxmetagen.llm_compat import completion_kwargs, note_error
+
+        def _call():
+            return self.openai_client.chat.completions.create(
+                **completion_kwargs(
+                    model, messages=messages, model=model, max_tokens=max_tokens,
+                    temperature=temperature, **kwargs,
+                )
+            )
+
+        try:
+            response = _call()
+        except Exception as exc:  # noqa: BLE001
+            # An endpoint the name rule doesn't recognise can still reject temperature;
+            # learn it and resend once without it.
+            if not note_error(model, exc):
+                raise
+            response = _call()
 
         token_usage = self._extract_and_log_usage(
             response, model, messages, max_tokens, temperature
@@ -467,12 +483,12 @@ class OpenAISpecClient(ChatClient):
         **kwargs,
     ) -> ChatCompletion:
         """Create a chat completion using OpenAI-compatible endpoint."""
+        from dbxmetagen.llm_compat import completion_kwargs
         return self.openai_client.chat.completions.create(
-            messages=messages,
-            model=model,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            **kwargs,
+            **completion_kwargs(
+                model, messages=messages, model=model, max_tokens=max_tokens,
+                temperature=temperature, **kwargs,
+            )
         )
 
     def create_structured_completion(

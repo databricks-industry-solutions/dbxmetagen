@@ -5,9 +5,9 @@ is a short paragraph describing the collective purpose and relationships of the
 tables in that community. Summaries are indexed in the metadata VS for broad
 questions that would otherwise require traversing many nodes.
 """
-
 import hashlib
 import logging
+import os
 from typing import Any, Dict, List
 
 logger = logging.getLogger(__name__)
@@ -129,7 +129,7 @@ def _get_stale_communities(spark, communities: List[Dict[str, Any]],
 
 
 def generate_summaries_batch(spark, catalog_name: str, schema_name: str,
-                             model: str = "databricks-claude-sonnet-4",
+                             model: str = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-5-5"),
                              min_tables: int = 2, table_names=None,
                              incremental: bool = True) -> int:
     """Discover communities and generate summaries via AI_QUERY batch SQL.
