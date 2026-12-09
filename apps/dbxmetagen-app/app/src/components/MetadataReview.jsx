@@ -1,3 +1,4 @@
+import { apiFetch } from '../deployment'
 import React, { useState, useEffect, useCallback, useMemo, useRef, useLayoutEffect } from 'react'
 import { safeFetch, ErrorBanner, PrereqBanner } from '../App'
 import { FKApplyPanel } from './ForeignKeyGeneration'
@@ -230,7 +231,7 @@ function ReviewEditor() {
   const [govBusy, setGovBusy] = useState(false)
   const [govResult, setGovResult] = useState(null)
   useEffect(() => {
-    fetch('/api/config').then(r => r.ok ? r.json() : {}).then(d => {
+    apiFetch('/api/config').then(r => r.ok ? r.json() : {}).then(d => {
       if (d) setGovTags({ enabled: !!d.enable_governed_tags, key: d.governed_domain_tag_name || '' })
     }).catch(() => {})
   }, [])
@@ -292,7 +293,7 @@ function ReviewEditor() {
   const deleteFkPredictions = async (preds) => {
     setFkDeleting(true)
     try {
-      const r = await fetch('/api/analytics/fk-delete', {
+      const r = await apiFetch('/api/analytics/fk-delete', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ predictions: preds }),
       })
@@ -315,7 +316,7 @@ function ReviewEditor() {
     }
   }
 
-  useEffect(() => { fetch('/api/ontology/entity-type-options').then(r => r.json()).then(d => setEntityTypeOptions(Array.isArray(d) ? d : [])).catch(() => {}) }, [])
+  useEffect(() => { apiFetch('/api/ontology/entity-type-options').then(r => r.json()).then(d => setEntityTypeOptions(Array.isArray(d) ? d : [])).catch(() => {}) }, [])
 
   const toggleTable = t => setSelectedTables(prev => {
     if (prev.includes(t)) return prev.filter(x => x !== t)  // removal always allowed
@@ -412,7 +413,7 @@ function ReviewEditor() {
       ? { schemas: [`${selectedCatalog}.${selectedSchema}`], offset, limit: REVIEW_PAGE_SIZE }
       : { tables: selectedTables.map(t => `${selectedCatalog}.${selectedSchema}.${t}`), offset, limit: REVIEW_PAGE_SIZE }
     try {
-      const res = await fetch('/api/metadata/review-combined', {
+      const res = await apiFetch('/api/metadata/review-combined', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
       })
       if (!res.ok) {
@@ -450,7 +451,7 @@ function ReviewEditor() {
     if (!names || names.length === 0) { setUcCurrent({}); return }
     setUcLoading(true)
     try {
-      const res = await fetch('/api/metadata/uc-current', {
+      const res = await apiFetch('/api/metadata/uc-current', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ tables: names }),
       })
@@ -505,12 +506,12 @@ function ReviewEditor() {
     try {
       if (dirtyTables.length) {
         const body = dirtyTables.map(r => ({ table_name: r.table_name, comment: r.comment, domain: r.domain, subdomain: r.subdomain, has_pii: r.has_pii, has_phi: r.has_phi }))
-        const res = await fetch('/api/metadata/knowledge-base', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+        const res = await apiFetch('/api/metadata/knowledge-base', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
         if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.detail || res.status) }
       }
       if (dirtyCols.length) {
         const body = dirtyCols.map(r => ({ column_id: r.column_id, comment: r.comment, classification: r.classification, classification_type: r.classification_type }))
-        const res = await fetch('/api/metadata/column-kb', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+        const res = await apiFetch('/api/metadata/column-kb', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
         if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.detail || res.status) }
       }
       setOriginal(JSON.parse(JSON.stringify(reviewData)))
@@ -563,7 +564,7 @@ function ReviewEditor() {
   const generateDdl = async () => {
     setDdlLoading(true); setDdlApplyResult(null); setDdlError(null)
     try {
-      const res = await fetch('/api/metadata/generate-ddl', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      const res = await apiFetch('/api/metadata/generate-ddl', { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(ddlPayload()) })
       const j = await res.json().catch(() => ({}))
       if (!res.ok) { setDdlError(errMsg(j.detail || `Request failed (${res.status})`)); return }
@@ -610,7 +611,7 @@ function ReviewEditor() {
         conflict_mode: skipExisting ? 'skip_existing' : 'overwrite',
         certified_policy,
       }).toString()
-      const res = await fetch(`/api/metadata/apply-ddl?${qs}`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      const res = await apiFetch(`/api/metadata/apply-ddl?${qs}`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(ddlPayload()) })
       const j = await res.json().catch(() => ({}))
       if (!res.ok) { setDdlApplyResult({ ok: false, detail: errMsg(j.detail || `Request failed (${res.status})`) }); return }
@@ -636,7 +637,7 @@ function ReviewEditor() {
       const tn = scopeMode === 'table'
         ? selectedTables.map(t => `${selectedCatalog}.${selectedSchema}.${t}`).join(',')
         : ''   // schema mode -> whole schema
-      const res = await fetch('/api/metadata/publish-governed-tags', {
+      const res = await apiFetch('/api/metadata/publish-governed-tags', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ table_names: tn }),
       })
@@ -649,7 +650,7 @@ function ReviewEditor() {
   const exportVolume = async (fmt) => {
     setExportLoading(true); setExportResult(null)
     try {
-      const res = await fetch('/api/metadata/export-volume', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      const res = await apiFetch('/api/metadata/export-volume', { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ tables: tableNames, format: fmt, include_columns: true, metadata_type: ddlCategory }) })
       const j = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(j.detail || res.status)
@@ -673,7 +674,7 @@ function ReviewEditor() {
     setBundleLoading(true); setBundleError(null); setBundleApplyResult(null); setBundleApplyProgress(null)
     setBundleSql(''); setBundleSections(null); setBundleCounts(null); setBundleWarnings(null); setBundleVolumePath(null)
     try {
-      const res = await fetch('/api/metadata/generate-ddl-bundle', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(bundlePayload()) })
+      const res = await apiFetch('/api/metadata/generate-ddl-bundle', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(bundlePayload()) })
       const j = await res.json().catch(() => ({}))
       if (!res.ok) { setBundleError(errMsg(j.detail || `Request failed (${res.status})`)); return }
       setBundleSql(j.sql || '')
@@ -694,7 +695,7 @@ function ReviewEditor() {
       const endpoint = bundleSections
         ? '/api/metadata/apply-ddl-bundle-sql'
         : '/api/metadata/apply-ddl-bundle'
-      const res = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+      const res = await apiFetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
       const j = await res.json().catch(() => ({}))
       if (!res.ok) { setBundleApplyResult({ ok: false, detail: errMsg(j.detail || `Request failed (${res.status})`) }); return }
       const taskId = j.task_id
@@ -703,7 +704,7 @@ function ReviewEditor() {
         for (let i = 0; i < 300; i++) {
           await new Promise(r => setTimeout(r, 1500))
           try {
-            const sr = await fetch(`/api/metadata/apply-ddl-bundle/status/${taskId}`)
+            const sr = await apiFetch(`/api/metadata/apply-ddl-bundle/status/${taskId}`)
             const sj = await sr.json().catch(() => ({}))
             setBundleApplyProgress(sj)
             if (sj.status === 'done') {
@@ -737,7 +738,7 @@ function ReviewEditor() {
     setVolumeFilesLoading(true)
     setVolumeFilesError(null)
     try {
-      const res = await fetch('/api/metadata/volume-files')
+      const res = await apiFetch('/api/metadata/volume-files')
       const j = await res.json().catch(() => ({}))
       if (!res.ok) { setVolumeFilesError(errMsg(j.detail || `Failed to list files (${res.status})`)); setVolumeFiles([]); return }
       setVolumeFiles(Array.isArray(j) ? j : [])
@@ -749,7 +750,7 @@ function ReviewEditor() {
     setShowVolumeBrowser(false)
     setImportLoading(true); setImportResult(null)
     try {
-      const res = await fetch('/api/metadata/import-reviewed', {
+      const res = await apiFetch('/api/metadata/import-reviewed', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ volume_path: volumePath })
       })
@@ -773,7 +774,7 @@ function ReviewEditor() {
     try {
       const fd = new FormData()
       fd.append('file', file)
-      const res = await fetch('/api/metadata/import-reviewed-upload', { method: 'POST', body: fd })
+      const res = await apiFetch('/api/metadata/import-reviewed-upload', { method: 'POST', body: fd })
       const j = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(errMsg(j.detail) || res.status)
       setImportResult({ ok: true, ...j })
@@ -1015,7 +1016,7 @@ function ReviewEditor() {
             <button onClick={async () => {
               setGlobalOntoApplying(true); setGlobalOntoResult(null)
               try {
-                const r = await fetch('/api/ontology/apply-tags', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ selections: allSelections }) })
+                const r = await apiFetch('/api/ontology/apply-tags', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ selections: allSelections }) })
                 const j = await r.json().catch(() => ({}))
                 setGlobalOntoResult(r.ok ? j : { error: j.detail || j })
               } catch (err) { setGlobalOntoResult({ error: err.message }) }
@@ -1058,7 +1059,7 @@ function ReviewEditor() {
               <button onClick={async () => {
                 setGlobalFkTagApplying(true); setGlobalFkTagResult(null)
                 try {
-                  const r = await fetch('/api/analytics/fk-apply-as-tags', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ predictions: allFkPreds }) })
+                  const r = await apiFetch('/api/analytics/fk-apply-as-tags', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ predictions: allFkPreds }) })
                   const j = await r.json().catch(() => ({}))
                   setGlobalFkTagResult(r.ok ? j : { error: j.detail || j })
                 } catch (err) { setGlobalFkTagResult({ error: err.message }) }
@@ -1070,7 +1071,7 @@ function ReviewEditor() {
               </button>
               <button onClick={async () => {
                 try {
-                  const r = await fetch('/api/analytics/fk-generate-sql', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ predictions: allFkPreds }) })
+                  const r = await apiFetch('/api/analytics/fk-generate-sql', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ predictions: allFkPreds }) })
                   const j = await r.json().catch(() => ({}))
                   setFkGenSql(r.ok ? (j.sql || '') : `-- Error: ${j.detail || 'Server error'}`)
                 } catch (err) { setFkGenSql(`-- Error: ${err.message}`) }
@@ -1196,7 +1197,7 @@ function ReviewEditor() {
                       const newStatus = ev.target.value
                       const sel = ev.target
                       setReviewData(prev => prev.map((t, i) => i === tblIdx ? { ...t, review_status: newStatus } : t))
-                      fetch('/api/ontology/set-review-status', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                      apiFetch('/api/ontology/set-review-status', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ table_name: tbl.table_name, review_status: newStatus }) })
                         .then(r => { sel.style.outline = r.ok ? '2px solid #22c55e' : '2px solid #ef4444'; setTimeout(() => { sel.style.outline = '' }, 1200) })
                         .catch(() => { sel.style.outline = '2px solid #ef4444'; setTimeout(() => { sel.style.outline = '' }, 1200) })
@@ -1320,7 +1321,7 @@ function ReviewEditor() {
                                     <select value={curRole ?? ''} title="Saves immediately to ontology_column_properties. Defines how this column is used (grouping, aggregation, joining, etc.)." onChange={ev => {
                                       const nr = ev.target.value
                                       setColPropOverrides(p => ({ ...p, [cpKey]: { ...(p[cpKey] || {}), property_role: nr } }))
-                                      fetch('/api/ontology/update-column-property', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                      apiFetch('/api/ontology/update-column-property', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                         body: JSON.stringify({ property_id: cpKey, property_role: nr, linked_entity_type: curLinked || null }) })
                                         .then(r => { if (!r.ok) setError('Failed to save property role') })
                                         .catch(() => setError('Failed to save property role — check connection'))
@@ -1338,7 +1339,7 @@ function ReviewEditor() {
                                       <input value={curLinked} placeholder="linked entity"
                                         onChange={ev => setColPropOverrides(p => ({ ...p, [cpKey]: { ...(p[cpKey] || {}), linked_entity_type: ev.target.value } }))}
                                         onBlur={ev => {
-                                          fetch('/api/ontology/update-column-property', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                          apiFetch('/api/ontology/update-column-property', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                             body: JSON.stringify({ property_id: cpKey, property_role: curRole, linked_entity_type: ev.target.value || null }) }).catch(() => {})
                                         }}
                                         className="text-[10px] border border-slate-300 dark:border-dbx-navy-400/40 rounded px-1 py-0.5 bg-white dark:bg-dbx-navy/60 dark:text-slate-200 w-20" />
@@ -1376,7 +1377,7 @@ function ReviewEditor() {
                             setTableTagApplying(p => ({ ...p, [tbl.table_name]: true }))
                             const et = tbl.primary_entity.entity_type
                             try {
-                              const r = await fetch('/api/ontology/apply-tags', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                              const r = await apiFetch('/api/ontology/apply-tags', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                 body: JSON.stringify({ selections: [{ entity_type: et, source_tables: [tbl.table_name], source_columns: [], entity_role: 'primary' }] }) })
                               const j = await r.json().catch(() => ({}))
                               setTableTagResults(p => ({ ...p, [tbl.table_name]: j }))
@@ -1422,7 +1423,7 @@ function ReviewEditor() {
                           if (!et) return
                           setRecEntLoading(p => ({ ...p, [tbl.table_name]: true }))
                           try {
-                            const r = await fetch('/api/ontology/set-recommended-entity', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                            const r = await apiFetch('/api/ontology/set-recommended-entity', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                               body: JSON.stringify({ table_name: tbl.table_name, entity_type: et }) })
                             if (r.ok) { setRecommendedEntity(p => ({ ...p, [tbl.table_name]: '' })); loadData() }
                           } catch {}
@@ -1462,7 +1463,7 @@ function ReviewEditor() {
                                 return { entity_type: entityTypeOverrides[e.entity_id] || e.entity_type, source_tables: [tbl.table_name], source_columns: Array.isArray(sc) ? sc : [], entity_role: e.entity_role || 'primary' }
                               })
                               try {
-                                const r = await fetch('/api/ontology/apply-tags', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ selections }) })
+                                const r = await apiFetch('/api/ontology/apply-tags', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ selections }) })
                                 const j = await r.json().catch(() => ({}))
                                 setOntoApplyResults(p => ({ ...p, [tbl.table_name]: j }))
                               } catch (err) { setOntoApplyResults(p => ({ ...p, [tbl.table_name]: { error: err.message } })) }
@@ -1513,7 +1514,7 @@ function ReviewEditor() {
                             if (!et) return
                             const cols = (colsEl?.value || '').split(',').map(c => c.trim()).filter(Boolean)
                             try {
-                              await fetch('/api/ontology/entity-add', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                              await apiFetch('/api/ontology/entity-add', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                 body: JSON.stringify({ entity_type: et, table_name: tbl.table_name, source_columns: cols.length ? cols : null }) })
                               etEl.value = ''; colsEl.value = ''
                               loadData()
@@ -1554,7 +1555,7 @@ function ReviewEditor() {
                                         onBlur={ev => {
                                           const val = (ev.target.value || '').trim()
                                           if (val && val !== e.entity_type) {
-                                            fetch('/api/ontology/update-entity-type', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                            apiFetch('/api/ontology/update-entity-type', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                               body: JSON.stringify({ entity_id: e.entity_id, new_entity_type: val }) }).catch(() => {})
                                           }
                                         }}
@@ -1588,7 +1589,7 @@ function ReviewEditor() {
                                         <button onClick={async (ev) => {
                                           ev.stopPropagation()
                                           try {
-                                            await fetch('/api/ontology/entity-review', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                            await apiFetch('/api/ontology/entity-review', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                               body: JSON.stringify({ entity_id: e.entity_id, validated: true, validation_notes: 'Approved' }) })
                                             loadData()
                                           } catch {}
@@ -1596,7 +1597,7 @@ function ReviewEditor() {
                                         <button onClick={async (ev) => {
                                           ev.stopPropagation()
                                           try {
-                                            await fetch('/api/ontology/entity-review', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                            await apiFetch('/api/ontology/entity-review', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                               body: JSON.stringify({ entity_id: e.entity_id, validated: false, validation_notes: 'REJECTED: User rejected' }) })
                                             loadData()
                                           } catch {}
@@ -1605,7 +1606,7 @@ function ReviewEditor() {
                                           ev.stopPropagation()
                                           if (!confirm('Delete this entity mapping?')) return
                                           try {
-                                            await fetch(`/api/ontology/entity/${encodeURIComponent(e.entity_id)}`, { method: 'DELETE' })
+                                            await apiFetch(`/api/ontology/entity/${encodeURIComponent(e.entity_id)}`, { method: 'DELETE' })
                                             loadData()
                                           } catch {}
                                         }} title="Delete this entity mapping" className="text-[10px] px-1.5 py-0.5 bg-red-500 text-white rounded hover:bg-red-600">Del</button>
@@ -1615,7 +1616,7 @@ function ReviewEditor() {
                                       ev.stopPropagation()
                                       const et = entityTypeOverrides[e.entity_id] || e.entity_type
                                       try {
-                                        const r = await fetch('/api/ontology/apply-tags', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                        const r = await apiFetch('/api/ontology/apply-tags', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                           body: JSON.stringify({ selections: [{ entity_type: et, source_tables: [tbl.table_name], source_columns: srcCols, entity_role: role }] }) })
                                         const j = await r.json().catch(() => ({}))
                                         setOntoApplyResults(p => ({ ...p, [tbl.table_name]: j }))
@@ -1660,7 +1661,7 @@ function ReviewEditor() {
                               linked_entity_type: colPropOverrides[cp.property_id]?.linked_entity_type ?? cp.linked_entity_type,
                             }))
                             try {
-                              const r = await fetch('/api/ontology/apply-property-tags', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                              const r = await apiFetch('/api/ontology/apply-property-tags', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                 body: JSON.stringify({ items }) })
                               const j = await r.json().catch(() => ({}))
                               setPropTagResults(p => ({ ...p, [tbl.table_name]: j }))
@@ -1699,7 +1700,7 @@ function ReviewEditor() {
                               <button onClick={async () => {
                                 setFkApplying(true); setFkApplyResult(null)
                                 try {
-                                  const r = await fetch('/api/analytics/fk-apply-from-predictions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ predictions: selPreds() }) })
+                                  const r = await apiFetch('/api/analytics/fk-apply-from-predictions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ predictions: selPreds() }) })
                                   const j = await r.json().catch(() => ({}))
                                   if (r.ok) {
                                     setFkApplyResult(j)
@@ -1715,7 +1716,7 @@ function ReviewEditor() {
                               </button>
                               <button onClick={async () => {
                                 try {
-                                  const r = await fetch('/api/analytics/fk-generate-sql', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ predictions: selPreds() }) })
+                                  const r = await apiFetch('/api/analytics/fk-generate-sql', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ predictions: selPreds() }) })
                                   const j = await r.json().catch(() => ({}))
                                   setFkGenSql(r.ok ? (j.sql || '') : `-- Error: ${j.detail || 'Server error'}`)
                                 } catch (err) { setFkGenSql(`-- Error: ${err.message}`) }
@@ -1746,7 +1747,7 @@ function ReviewEditor() {
                             const dstCol = document.getElementById(`add-fk-dst-col-${tblIdx}`)?.value?.trim()
                             if (!srcCol || !dstTbl || !dstCol) return
                             try {
-                              await fetch('/api/analytics/fk-add', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                              await apiFetch('/api/analytics/fk-add', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                 body: JSON.stringify({ src_column: `${tbl.table_name}.${srcCol}`, dst_column: `${dstTbl}.${dstCol}`, src_table: tbl.table_name, dst_table: dstTbl }) })
                               document.getElementById(`add-fk-src-col-${tblIdx}`).value = ''
                               document.getElementById(`add-fk-dst-tbl-${tblIdx}`).value = ''
@@ -1821,14 +1822,14 @@ function ReviewEditor() {
                                 <td className="px-1 py-1 flex items-center gap-1">
                                   <button onClick={async () => {
                                     try {
-                                      await fetch('/api/analytics/fk-review', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                      await apiFetch('/api/analytics/fk-review', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                         body: JSON.stringify({ src_column: fk.src_column, dst_column: fk.dst_column, src_table: fk.src_table, dst_table: fk.dst_table, is_fk: true }) })
                                       loadData()
                                     } catch {}
                                   }} title="Approve this FK" className="text-green-500 hover:text-green-700 text-xs font-bold">&#x2713;</button>
                                   <button onClick={async () => {
                                     try {
-                                      await fetch('/api/analytics/fk-review', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                      await apiFetch('/api/analytics/fk-review', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                                         body: JSON.stringify({ src_column: fk.src_column, dst_column: fk.dst_column, src_table: fk.src_table, dst_table: fk.dst_table, is_fk: false }) })
                                       loadData()
                                     } catch {}
@@ -2331,7 +2332,7 @@ function EntityTagsPanel() {
     })
     if (!selections.length) { setApplying(false); return }
     try {
-      const r = await fetch('/api/ontology/apply-tags', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ selections }) })
+      const r = await apiFetch('/api/ontology/apply-tags', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ selections }) })
       const j = await r.json().catch(() => ({}))
       setApplyResult(r.ok ? j : { error: j.detail || j })
     } catch (e) { setApplyResult({ error: e.message }) }
@@ -2480,7 +2481,7 @@ export default function MetadataReview({ onNavigate, pipelineStats }) {
       body = modified.map(r => ({ schema_id: r.schema_id, comment: r.comment ?? undefined, domain: r.domain ?? undefined }))
     }
     try {
-      const res = await fetch(ep, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      const res = await apiFetch(ep, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
       if (!res.ok) {
         const t = await res.text()
         let msg = res.status + ''
@@ -2517,7 +2518,7 @@ export default function MetadataReview({ onNavigate, pipelineStats }) {
   const runGenerateDdl = async () => {
     setDdlLoading(true)
     setDdlApplyResult(null)
-    const r = await fetch('/api/metadata/generate-ddl', {
+    const r = await apiFetch('/api/metadata/generate-ddl', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(_buildDdlBody())
@@ -2531,7 +2532,7 @@ export default function MetadataReview({ onNavigate, pipelineStats }) {
     if (!confirm('Apply DDL changes to your catalog? This modifies table/column metadata.')) return
     setDdlLoading(true)
     setDdlApplyResult(null)
-    const r = await fetch('/api/metadata/apply-ddl', {
+    const r = await apiFetch('/api/metadata/apply-ddl', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(_buildDdlBody())

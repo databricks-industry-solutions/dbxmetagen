@@ -146,13 +146,15 @@ def _data_overlap_decision(
       4. mirror veto: a FK is many-to-one, so the CHILD (FK side) repeats parent keys and
          is NON-unique. When BOTH sides are unique the relationship is 1:1 -- almost always
          a table mirror/staging copy (dim_customer vs dim_customer_staging) sharing a unique
-         column, NOT a FK. Reject unless the ontology corroborates a legitimate 1:1 link.
+         column, NOT a FK. Always rejected; an ontology type match does not lift the veto
+         (an ontology can be confidently wrong about a mirror).
          This is the value-overlap generator's own precision call; a real 1:1 FK is better
          asserted by a declared constraint or ontology (higher-trust sources), not by blind
          value containment.
       5. directional containment |child ∩ parent| / |child| >= bar. The bar is RELAXED
          when the pair carries a strong prior:
-           - ontology corroboration (both columns share an entity/property type), OR
+           - ontology corroboration (``ontology_typed``; the caller sets it only when
+             ``ontology_relaxed_containment`` is on, which is off by default), OR
            - a distinctive REGISTERED format on both sides (email/npi/ndc/cusip/uuid --
              NOT generic strings or codes).
          The relaxation exists because sample-set containment under-estimates true
@@ -169,7 +171,7 @@ def _data_overlap_decision(
         return None
     if not (parent_unique or parent_card >= 0.9):
         return None
-    if child_unique and not ontology_typed:
+    if child_unique:
         return None
     containment = len(inter) / max(len(child_vals), 1)
     bar = min_containment
@@ -180,6 +182,26 @@ def _data_overlap_decision(
     if containment < bar:
         return None
     return round(containment, 4)
+
+
+def _cap_overlap_per_child(emitted: list, k: int) -> list:
+    """Keep each child column's best ``k`` value-overlap parents; drop the parent-size field.
+
+    Input tuples: (col_a=child, col_b=parent, table_a, table_b, dtype_a, dtype_b,
+    containment, parent_distinct). Best = highest containment, then the SMALLEST parent
+    domain (the tightest key set that still contains the child is the most specific match),
+    then parent name for determinism. ``k <= 0`` keeps everything.
+    """
+    if k and k > 0:
+        by_child: dict = {}
+        for t in emitted:
+            by_child.setdefault(t[0], []).append(t)
+        kept = []
+        for rows in by_child.values():
+            rows.sort(key=lambda t: (-t[6], t[7] if t[7] is not None else float("inf"), t[1]))
+            kept.extend(rows[:k])
+        emitted = kept
+    return [t[:7] for t in emitted]
 
 
 def _generic_names_sql(names: Tuple[str, ...]) -> str:
@@ -253,6 +275,10 @@ class FKPredictionConfig:
     apply_ddl: bool = False
     dry_run: bool = False
     ontology_match_bonus_weight: float = 0.15
+    # False = ignore every ontology-derived signal (relationship and column-property
+    # candidates, typed pairs, entity match, ontology PK flags), including rows already
+    # stored by an earlier run. Forced off when ontology_bundle is 'none'/'off'.
+    use_ontology_signals: bool = True
     same_schema_bonus: float = 0.10
     cross_schema_penalty: float = -0.10
     rule_score_min_for_ai: float = 0.50
@@ -272,12 +298,19 @@ class FKPredictionConfig:
     enable_data_overlap_candidates: bool = True
     fk_data_overlap_min_containment: float = 0.85       # directional containment bar
     fk_data_overlap_min_containment_ontology: float = 0.60  # relaxed bar when ontology corroborates
+    # Experimental, off by default: let ontology-typed pairs use the relaxed containment bar above.
+    # Off = the ontology proposes candidates and adds its capped score bonus, nothing more.
+    ontology_relaxed_containment: bool = False
     fk_data_overlap_min_containment_distinctive: float = 0.30  # relaxed bar for distinctive formats (email/npi/ndc/cusip/uuid)
     fk_data_overlap_min_distinct: int = 8               # small-domain veto (both sides < N -> skip)
     fk_data_overlap_weight: float = 0.25                # rule_score contribution
     fk_data_overlap_max_candidates: int = 2000          # global emitted-pair ceiling
+    # Keep at most this many value-overlap parents per child column (0 = no cap). Small-int
+    # domains are contained in many key columns, so uncapped this generator floods the AI
+    # judge budget with near-identical pairs for the same child.
+    fk_data_overlap_max_per_child: int = 3
     fk_mirror_uniqueness_threshold: float = 0.95        # both card ratios >= this on a low-trust pair -> 1:1 table mirror, veto
-    skip_ai_min_parent_uniqueness: float = 0.95         # column-property pairs bypass the AI only if one side is this unique
+    skip_ai_min_parent_uniqueness: float = 0.95         # deprecated, unused: column-property pairs always go to the AI judge
     # Diagnostics: when on, run() adds per-stage candidate counts and the pairs that
     # fell below rule_score_min_for_ai to its result. Costs extra Spark actions, so
     # it's off by default. The AI-rejected pairs list is always returned (cheap).
@@ -416,38 +449,16 @@ class FKPredictor:
 
     def _with_skip_ai_flags(self, df: DataFrame) -> DataFrame:
         qmin = self.config.skip_ai_query_min_observations
-        if self.config.federation_mode:
-            # Federated profiling stores no distinct counts (COUNT(DISTINCT) does not
-            # push down), so the uniqueness ratios here are 0.0 or a 0.5 fallback rather
-            # than evidence. Keep the previous behavior instead of sending every
-            # column-property pair to the AI.
-            col_prop_key_side = F.lit(True)
-        else:
-            col_prop_key_side = (
-                F.greatest(
-                    F.coalesce(F.col("_card_ratio_a"), F.lit(0.0)),
-                    F.coalesce(F.col("_card_ratio_b"), F.lit(0.0)),
-                )
-                >= F.lit(self.config.skip_ai_min_parent_uniqueness)
-            )
         return df.withColumn(
             "skip_ai",
             # Declared catalog FKs are ground truth; skip AI only when the
             # skip_ai_for_declared_fk flag allows it (set false to still run
-            # declared FKs through AI validation). Column-property FKs (from OWL
-            # bundles) are declared-ish and always skip. Query-history FKs skip
-            # once they clear the observation threshold.
+            # declared FKs through AI validation). Query-history FKs skip once they
+            # clear the observation threshold. Ontology column-property pairs always
+            # go to the judge: an ontology can be confidently wrong.
             (
                 (F.col("source_rank") == F.lit(SR_DECLARED))
                 & F.lit(self.config.skip_ai_for_declared_fk)
-            )
-            | (
-                # Column-property pairs bypass the AI only when one side looks like a
-                # key (not checked in federation mode, see above). Two non-unique
-                # columns (child -> child, e.g. two tables that both reference orders)
-                # are not an FK, so they go to normal AI review.
-                (F.col("source_rank") == F.lit(SR_COL_PROP))
-                & col_prop_key_side
             )
             | (
                 (F.col("source_rank") == F.lit(SR_QUERY))
@@ -825,7 +836,8 @@ class FKPredictor:
         min_c_ont = self.config.fk_data_overlap_min_containment_ontology
         min_distinct = self.config.fk_data_overlap_min_distinct
         ceiling = self.config.fk_data_overlap_max_candidates
-        ont_pairs = self._ontology_typed_column_pairs()
+        # Ontology typing relaxes the containment bar only when explicitly enabled.
+        ont_pairs = self._ontology_typed_column_pairs() if self.config.ontology_relaxed_containment else set()
 
         min_c_dist = self.config.fk_data_overlap_min_containment_distinctive
         emitted = []
@@ -861,7 +873,7 @@ class FKPredictor:
                     col_a_id = f"{a['table']}.{a['col']}"
                     col_b_id = f"{b['table']}.{b['col']}"
                     emitted.append((col_a_id, col_b_id, a["table"], b["table"],
-                                    a["dtype"], b["dtype"], containment))
+                                    a["dtype"], b["dtype"], containment, b["distinct"]))
                     if len(emitted) >= ceiling:
                         break
                 if len(emitted) >= ceiling:
@@ -871,6 +883,11 @@ class FKPredictor:
 
         if not emitted:
             return self._empty_candidate_df()
+        before_cap = len(emitted)
+        emitted = _cap_overlap_per_child(emitted, self.config.fk_data_overlap_max_per_child)
+        if len(emitted) < before_cap:
+            logger.info("Value-overlap per-child cap (%d): %d -> %d candidates",
+                        self.config.fk_data_overlap_max_per_child, before_cap, len(emitted))
 
         out = self.spark.createDataFrame(
             emitted,
@@ -883,55 +900,101 @@ class FKPredictor:
         logger.info("Value-overlap FK candidates: %d", len(emitted))
         return out
 
+    def _ontology_typed_column_pairs_sql(self) -> str:
+        """SQL for the ontology-typed (child_table, child_col, parent_table, parent_col) pairs.
+
+        A pair is typed only when it is structurally a reference to an entity's home:
+        the child column links to entity type T, and the parent table is a PRIMARY
+        table of T. The parent column must be that table's primary key or itself be
+        linked to T. Sibling columns (two columns in non-T tables that both reference
+        T, e.g. two Person references) are NOT typed pairs: neither side is T's home,
+        so they must not earn relaxed containment.
+
+        Same catalog.schema only unless ontology_cross_block. SUBSTRING_INDEX avoids
+        the regex escaping that SPLIT on '.' needs inside Python strings.
+        """
+        cp = self.config.fq(self.config.column_properties_table)
+        ent = self.config.fq(self.config.ontology_entities_table)
+        block_filter = ""
+        if not self.config.ontology_cross_block:
+            block_filter = (
+                "AND SUBSTRING_INDEX(l.table_name, '.', 2) = SUBSTRING_INDEX(p.table_name, '.', 2)"
+            )
+        return f"""
+        WITH linked AS (
+            SELECT table_name, column_name, linked_entity_type
+            FROM {cp}
+            WHERE linked_entity_type IS NOT NULL
+        ),
+        primary_tables AS (
+            SELECT DISTINCT entity_type, table_name FROM (
+                SELECT entity_type, EXPLODE(source_tables) AS table_name
+                FROM {ent}
+                WHERE entity_role = 'primary'
+            ) _pt
+        ),
+        parent_cols AS (
+            SELECT pt.entity_type, pt.table_name, c.column_name
+            FROM primary_tables pt
+            JOIN {cp} c ON c.table_name = pt.table_name
+            WHERE c.property_role = 'primary_key'
+               OR c.linked_entity_type = pt.entity_type
+        )
+        SELECT DISTINCT l.table_name AS ta, l.column_name AS ca,
+                        p.table_name AS tb, p.column_name AS cb
+        FROM linked l
+        JOIN parent_cols p ON l.linked_entity_type = p.entity_type
+        WHERE l.table_name != p.table_name
+          {block_filter}
+        """
+
     def _ontology_typed_column_pairs(self) -> set:
-        """Set of (ta, ca, tb, cb) column pairs whose BOTH columns resolve to the same
-        ontology entity/property type -- used to RELAX the containment bar (ontology as a
-        strong corroborating signal, never a gate). Best-effort; empty on any failure."""
+        """Set of (child_table, child_col, parent_table, parent_col) pairs that are
+        structurally typed by the ontology (see _ontology_typed_column_pairs_sql) --
+        used to RELAX the containment bar (ontology as a corroborating signal, never
+        a gate). Built in SQL. Best-effort; empty on any failure (e.g. no ontology
+        tables yet)."""
         pairs: set = set()
+        if not self.config.use_ontology_signals:
+            return pairs
         try:
-            cp = self.config.fq(self.config.column_properties_table)
-            rows = self.spark.sql(
-                f"SELECT table_name, column_name, linked_entity_type FROM {cp} "
-                f"WHERE linked_entity_type IS NOT NULL"
-            ).collect()
-            by_type: dict = {}
-            for r in rows:
-                by_type.setdefault(r.linked_entity_type, []).append((r.table_name, r.column_name))
-            for _t, members in by_type.items():
-                for (ta, ca) in members:
-                    for (tb, cb) in members:
-                        if ta != tb:
-                            pairs.add((ta, ca, tb, cb))
-        except Exception:
-            pass
-        return pairs
+            rows = self.spark.sql(self._ontology_typed_column_pairs_sql()).collect()
+            return {(r.ta, r.ca, r.tb, r.cb) for r in rows}
+        except Exception as e:
+            logger.info("Ontology-typed column pairs unavailable, none used: %s", e)
+            return set()
 
     # ------------------------------------------------------------------
     # Step 1b: Ontology-driven FK candidates
     # ------------------------------------------------------------------
     def get_ontology_relationship_candidates(self) -> DataFrame:
-        """Generate FK candidates from ontology_relationships (same-block by default)."""
+        """Generate FK candidates from ontology_relationships (same-block by default).
+
+        Name parts use SUBSTRING_INDEX on '.', not SPLIT: SPLIT takes a regex, and the
+        escaping it needs inside a Python string was wrong here, so this generator used
+        to emit nothing (every name split on every character)."""
         ont_rels = self.config.fq(self.config.ontology_relationships_table)
         ont_ent = self.config.fq(self.config.ontology_entities_table)
         nodes = self.config.fq(self.config.nodes_table)
         k = self.config.max_candidates_per_table_pair
+        empty = self.spark.createDataFrame(
+            [], "col_a STRING, col_b STRING, col_similarity DOUBLE, "
+            "table_a STRING, table_b STRING, dtype_a STRING, dtype_b STRING, "
+            "table_similarity DOUBLE, source_rank INT, query_hit_count INT"
+        )
+        if not self.config.use_ontology_signals:
+            logger.info("Ontology signals off: no ontology relationship candidates")
+            return empty
         try:
             self.spark.sql(f"SELECT 1 FROM {ont_rels} LIMIT 1").collect()
         except Exception:
             logger.info("ontology_relationships table not available, skipping")
-            return self.spark.createDataFrame(
-                [], "col_a STRING, col_b STRING, col_similarity DOUBLE, "
-                "table_a STRING, table_b STRING, dtype_a STRING, dtype_b STRING, "
-                "table_similarity DOUBLE, source_rank INT, query_hit_count INT"
-            )
+            return empty
 
         block_filter = ""
         if not self.config.ontology_cross_block:
             block_filter = """
-              AND CONCAT_WS('.', ELEMENT_AT(SPLIT(st.table_name, '\\.'), 1),
-                    ELEMENT_AT(SPLIT(st.table_name, '\\.'), 2))
-                  = CONCAT_WS('.', ELEMENT_AT(SPLIT(dt.table_name, '\\.'), 1),
-                    ELEMENT_AT(SPLIT(dt.table_name, '\\.'), 2))"""
+              AND SUBSTRING_INDEX(st.table_name, '.', 2) = SUBSTRING_INDEX(dt.table_name, '.', 2)"""
 
         max_tp = self.config.max_ontology_table_pairs
         sql = f"""
@@ -945,19 +1008,19 @@ class FKPredictor:
         ),
         table_pairs AS (
             SELECT table_a, table_b FROM (
-                SELECT st.table_name AS table_a, dt.table_name AS table_b
+                SELECT DISTINCT st.table_name AS table_a, dt.table_name AS table_b
                 FROM rels r
                 JOIN src_tables st ON r.src_entity_type = st.entity_type
                 JOIN src_tables dt ON r.dst_entity_type = dt.entity_type
                 WHERE st.table_name != dt.table_name
                 {block_filter}
-                ORDER BY st.table_name, dt.table_name
+                ORDER BY table_a, table_b
             ) _tp
             LIMIT {max_tp}
         ),
         cols AS (
             SELECT id, parent_id, data_type,
-                   LOWER(ELEMENT_AT(SPLIT(id, '\\.'), -1)) AS col_short
+                   LOWER(SUBSTRING_INDEX(id, '.', -1)) AS col_short
             FROM {nodes}
             WHERE node_type = 'column'
               AND NOT {_dtype_excluded('data_type')}
@@ -966,16 +1029,16 @@ class FKPredictor:
             SELECT * FROM cols WHERE col_short RLIKE '(_id|_key|_code)$' OR col_short = 'id'
         ),
         candidate_pairs AS (
-            SELECT ca.id AS col_a, cb.id AS col_b,
+            SELECT DISTINCT ca.id AS col_a, cb.id AS col_b,
                    tp.table_a, tp.table_b,
                    ca.data_type AS dtype_a, cb.data_type AS dtype_b,
                    0.0 AS col_similarity, 0.0 AS table_similarity,
                    CASE
                      WHEN ca.col_short = cb.col_short THEN 3.0
                      WHEN REPLACE(REPLACE(ca.col_short, '_id', ''), '_key', '')
-                       = REGEXP_REPLACE(LOWER(ELEMENT_AT(SPLIT(tp.table_b, '\\.'), -1)), 's$', '') THEN 2.0
+                       = REGEXP_REPLACE(LOWER(SUBSTRING_INDEX(tp.table_b, '.', -1)), 's$', '') THEN 2.0
                      WHEN REPLACE(REPLACE(cb.col_short, '_id', ''), '_key', '')
-                       = REGEXP_REPLACE(LOWER(ELEMENT_AT(SPLIT(tp.table_a, '\\.'), -1)), 's$', '') THEN 2.0
+                       = REGEXP_REPLACE(LOWER(SUBSTRING_INDEX(tp.table_a, '.', -1)), 's$', '') THEN 2.0
                      ELSE 1.0
                    END AS name_match_score
             FROM table_pairs tp
@@ -985,9 +1048,9 @@ class FKPredictor:
               AND (
                   ca.col_short = cb.col_short
                   OR REPLACE(REPLACE(ca.col_short, '_id', ''), '_key', '')
-                     = REGEXP_REPLACE(LOWER(ELEMENT_AT(SPLIT(tp.table_b, '\\.'), -1)), 's$', '')
+                     = REGEXP_REPLACE(LOWER(SUBSTRING_INDEX(tp.table_b, '.', -1)), 's$', '')
                   OR REPLACE(REPLACE(cb.col_short, '_id', ''), '_key', '')
-                     = REGEXP_REPLACE(LOWER(ELEMENT_AT(SPLIT(tp.table_a, '\\.'), -1)), 's$', '')
+                     = REGEXP_REPLACE(LOWER(SUBSTRING_INDEX(tp.table_a, '.', -1)), 's$', '')
               )
         ),
         capped AS (
@@ -1044,6 +1107,9 @@ class FKPredictor:
             "table_a STRING, table_b STRING, dtype_a STRING, dtype_b STRING, "
             "table_similarity DOUBLE, source_rank INT, query_hit_count INT"
         )
+        if not self.config.use_ontology_signals:
+            logger.info("Ontology signals off: no column-property candidates")
+            return empty
         try:
             self.spark.sql(f"SELECT 1 FROM {cp} LIMIT 1").collect()
         except Exception:
@@ -1339,7 +1405,7 @@ class FKPredictor:
         """
         ont = self.config.fq(self.config.ontology_entities_table)
         ont_rels = self.config.fq(self.config.ontology_relationships_table)
-        ent_cols = self._table_columns(ont)
+        ent_cols = self._table_columns(ont) if self.config.use_ontology_signals else []
         if not ent_cols:
             return candidates.withColumn("entity_match", F.lit(0.0)) \
                 .withColumn("entity_type_a", F.lit(None).cast("string")) \
@@ -1577,6 +1643,8 @@ class FKPredictor:
         """Add is_pk_a / is_pk_b flags from ontology_column_properties primary_key classification."""
         cp = self.config.fq(self.config.column_properties_table)
         _default = candidates.withColumn("is_pk_a", F.lit(False)).withColumn("is_pk_b", F.lit(False))
+        if not self.config.use_ontology_signals:
+            return _default
         try:
             pk_fqns = [
                 r.pk_fqn for r in self.spark.sql(f"""
@@ -1590,9 +1658,9 @@ class FKPredictor:
         if not pk_fqns:
             return _default
         col_a_fqn = F.concat(F.col("table_a"), F.lit("."),
-                             F.lower(F.element_at(F.split(F.col("col_a"), r"\\."), -1)))
+                             F.lower(F.substring_index(F.col("col_a"), ".", -1)))
         col_b_fqn = F.concat(F.col("table_b"), F.lit("."),
-                             F.lower(F.element_at(F.split(F.col("col_b"), r"\\."), -1)))
+                             F.lower(F.substring_index(F.col("col_b"), ".", -1)))
         return (
             candidates
             .withColumn("is_pk_a", col_a_fqn.isin(pk_fqns))
@@ -2288,7 +2356,15 @@ class FKPredictor:
             F.regexp_replace(F.col("ai_raw"), r"^```(?:json)?\s*|\s*```$", ""),
         )
         parsed = cleaned.withColumn("ai_parsed", F.from_json(F.col("ai_raw"), schema))
-        is_fk = F.coalesce(F.col("ai_parsed.is_fk"), F.lit(False))
+        # Unparseable judge output (e.g. a number written as "0. nine") or a missing is_fk /
+        # confidence means the pair was NOT judged. Treat it like a budget-overflow pair
+        # (keep it only when rule_score clears the confidence threshold) instead of as a
+        # confident "not an FK".
+        unparsed = (F.col("ai_parsed").isNull() | F.col("ai_parsed.is_fk").isNull()
+                    | F.col("ai_parsed.confidence").isNull())
+        thresh = F.lit(self.config.confidence_threshold)
+        heur_fk = F.col("rule_score") >= thresh
+        is_fk = F.when(unparsed, heur_fk).otherwise(F.col("ai_parsed.is_fk"))
         raw_conf = F.greatest(F.lit(0.0), F.least(F.lit(1.0),
             F.coalesce(F.col("ai_parsed.confidence"), F.lit(0.0))))
         return (
@@ -2296,11 +2372,14 @@ class FKPredictor:
             .withColumn("ai_is_fk", is_fk)
             .withColumn(
                 "ai_confidence",
-                F.when(F.col("ai_is_fk"), raw_conf).otherwise(F.lit(0.0)),
+                F.when(unparsed, F.when(heur_fk, F.col("rule_score")).otherwise(F.lit(0.0)))
+                .when(F.col("ai_is_fk"), raw_conf).otherwise(F.lit(0.0)),
             )
             .withColumn(
                 "ai_reasoning",
-                F.coalesce(F.col("ai_parsed.reasoning"), F.col("ai_raw")),
+                F.when(unparsed, F.concat(F.lit("unparseable_ai_response_heuristic: "),
+                                          F.substring(F.col("ai_raw"), 1, 500)))
+                .otherwise(F.coalesce(F.col("ai_parsed.reasoning"), F.col("ai_raw"))),
             )
             .withColumn("ai_fk_side", F.lower(F.col("ai_parsed.fk_column")))
             .drop("ai_raw", "ai_parsed", "comment_a", "comment_b")
@@ -3356,10 +3435,24 @@ def predict_foreign_keys(
     fk_data_overlap_min_distinct: int = 8,
     fk_data_overlap_weight: float = 0.25,
     fk_data_overlap_max_candidates: int = 2000,
+    fk_data_overlap_max_per_child: int = 3,
     fk_mirror_uniqueness_threshold: float = 0.95,
     diagnostics: bool = False,
+    ontology_relaxed_containment: bool = False,
+    ontology_bundle: Optional[str] = None,
+    use_ontology_signals: bool = True,
+    ontology_match_bonus_weight: float = 0.15,
 ) -> Dict[str, Any]:
-    """Convenience function to run FK prediction."""
+    """Convenience function to run FK prediction.
+
+    ``ontology_bundle='none'`` (or ``'off'``) forces ``use_ontology_signals`` off, so
+    ontology rows stored by an earlier run never influence the result.
+    """
+    from dbxmetagen.ontology_resolve import is_ontology_disabled
+    if is_ontology_disabled(ontology_bundle):
+        if use_ontology_signals:
+            logger.info("ontology_bundle='%s': ontology FK signals forced off", ontology_bundle)
+        use_ontology_signals = False
     from dbxmetagen.processing import _check_federation_guard
     _check_federation_guard(spark, catalog_name, schema_name, table_names, federation_mode)
 
@@ -3395,8 +3488,12 @@ def predict_foreign_keys(
         fk_data_overlap_min_distinct=fk_data_overlap_min_distinct,
         fk_data_overlap_weight=fk_data_overlap_weight,
         fk_data_overlap_max_candidates=fk_data_overlap_max_candidates,
+        fk_data_overlap_max_per_child=fk_data_overlap_max_per_child,
         fk_mirror_uniqueness_threshold=fk_mirror_uniqueness_threshold,
         diagnostics=diagnostics,
+        use_ontology_signals=use_ontology_signals,
+        ontology_match_bonus_weight=ontology_match_bonus_weight,
+        ontology_relaxed_containment=ontology_relaxed_containment,
     )
     predictor = FKPredictor(spark, config)
     return predictor.run(sweep_stale=sweep_stale)

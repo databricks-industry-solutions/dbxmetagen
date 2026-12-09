@@ -1,3 +1,4 @@
+import { apiFetch } from './deployment'
 import React, { useState, useEffect, useRef } from 'react'
 import { ViewModeContext } from './hooks/useViewMode'
 import { CertifiedApplyPolicyContext } from './hooks/useCertifiedApplyPolicy'
@@ -37,13 +38,15 @@ import SyncOps from './components/SyncOps'
 import GettingStarted from './components/GettingStarted'
 import Home from './components/Home'
 import UCPages from './components/UCPages'
+import DeploymentSwitcher from './components/DeploymentSwitcher'
+import Deployments from './components/Deployments'
 const COMPONENTS = {
   home: Home,
   guide: GettingStarted,
   agent: AgentChat, jobs: BatchJobs, metadata: MetadataReview,
   entities: EntityBrowser, semantic: SemanticLayer, genie: GenieBuilder,
   analyst: AnalystChat, context: CustomerContext, ontologyBuilder: OntologyBuilder,
-  syncops: SyncOps, pages: UCPages,
+  syncops: SyncOps, pages: UCPages, deployments: Deployments,
 }
 
 const NAV_CAT_COLORS = {
@@ -80,6 +83,7 @@ const MORE_NAV = {
     { id: 'entities', label: 'Entity Browser', desc: 'Entity-first navigation with conformance view' },
     { id: 'ontologyBuilder', label: 'Build Ontology', desc: 'Visual entity, relationship, and property editor' },
     { id: 'syncops', label: 'Sync & Ops', desc: 'Rebuild graph/index, sync to Lakebase, set up MCP' },
+    { id: 'deployments', label: 'Deployments', desc: 'Source tables + ontology + output schema, set once and launched by name' },
     // 'guide' intentionally omitted from More — reachable via the header "?" button.
   ],
 }
@@ -94,7 +98,7 @@ const TOUR_ENABLED = false
 
 export async function safeFetch(url, options) {
   try {
-    const res = await fetch(url, options)
+    const res = await apiFetch(url, options)
     if (!res.ok) {
       const body = await res.text().catch(() => '')
       let msg = `Error ${res.status}`
@@ -108,7 +112,7 @@ export async function safeFetch(url, options) {
 
 export async function safeFetchObj(url, options) {
   try {
-    const res = await fetch(url, options)
+    const res = await apiFetch(url, options)
     if (!res.ok) {
       const body = await res.text().catch(() => '')
       let msg = `Error ${res.status}`
@@ -292,7 +296,7 @@ function AuthStatusBadge() {
   const [auth, setAuth] = useState(null)
   const [expanded, setExpanded] = useState(false)
   useEffect(() => {
-    fetch('/api/auth/check').then(r => r.ok ? r.json() : null).then(setAuth).catch(() => {})
+    apiFetch('/api/auth/check').then(r => r.ok ? r.json() : null).then(setAuth).catch(() => {})
   }, [])
   if (!auth) return null
   const ok = auth.has_catalog_access && auth.has_schema_access
@@ -461,6 +465,7 @@ export default function App() {
             </div>
           </button>
           <div className="flex items-center gap-1.5">
+            <DeploymentSwitcher />
             <AuthStatusBadge />
             <button onClick={() => setActiveTab('guide')} data-tour="header-guide"
               className="w-8 h-8 flex items-center justify-center rounded-lg bg-white/10 backdrop-blur-sm border border-white/10 text-dbx-oat/80 hover:text-white hover:bg-white/20 transition-all text-sm font-bold"

@@ -1,7 +1,7 @@
 {
   "name": "dbxmetagen-app",
   "private": true,
-  "version": "0.10.85",
+  "version": "0.10.87",
   "type": "module",
   "scripts": {
     "dev": "vite",

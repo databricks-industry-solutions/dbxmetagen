@@ -1,3 +1,4 @@
+import { apiFetch } from '../deployment'
 import React, { useState, useEffect } from 'react'
 import { PageHeader, SkeletonCards } from './ui'
 
@@ -34,11 +35,11 @@ export function CoverageSummary({ catalog }) {
     const catParam = resolvedCatalog ? `?catalog=${encodeURIComponent(resolvedCatalog)}` : ''
     setHolistic(null)
     setReviewSummary(null)
-    fetch(`/api/coverage/holistic${catParam}`)
+    apiFetch(`/api/coverage/holistic${catParam}`)
       .then(r => r.ok ? r.json() : Promise.reject(new Error(`${r.status}`)))
       .then(setHolistic)
       .catch(() => setHolistic({ _error: true }))
-    fetch(`/api/coverage/review-summary${catParam}`)
+    apiFetch(`/api/coverage/review-summary${catParam}`)
       .then(r => r.ok ? r.json() : []).then(setReviewSummary).catch(() => {})
   }, [resolvedCatalog])
 
@@ -134,7 +135,7 @@ export default function Coverage() {
   const [selectedCatalog, setSelectedCatalog] = useState('')
 
   useEffect(() => {
-    fetch('/api/catalogs').then(r => r.ok ? r.json() : []).then(setCatalogs).catch(() => {})
+    apiFetch('/api/catalogs').then(r => r.ok ? r.json() : []).then(setCatalogs).catch(() => {})
   }, [])
 
   return (

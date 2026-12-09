@@ -1,3 +1,4 @@
+import { apiFetch } from '../deployment'
 import React, { useState, useEffect, useRef, useCallback, Component } from 'react'
 import { ErrorBanner } from '../App'
 import { cachedFetchObj, TTL } from '../apiCache'
@@ -7,6 +8,7 @@ import { useViewMode } from '../hooks/useViewMode'
 import { useCertifiedApplyPolicy } from '../hooks/useCertifiedApplyPolicy'
 import RunEntry from './RunEntry'
 import TableScopePicker, { scopeToTableNames } from './TableScopePicker'
+import DeploymentSelect from './DeploymentSelect'
 
 class TabErrorBoundary extends Component {
   state = { error: null }
@@ -52,6 +54,8 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
   const [catalogName, setCatalogName] = useState('')
   const [schemaName, setSchemaName] = useState('')
   const [error, setError] = useState(null)
+  // Launch from a registered Deployment (server resolves tables/ontology/output); '' = free-form.
+  const [deploymentId, setDeploymentId] = useState('')
   const [ontologyBundle, setOntologyBundle] = useState(() => {
     try { return localStorage.getItem('dbxmetagen_ontologyBundle') || '' } catch { return '' }
   })
@@ -118,7 +122,7 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
     setGenMenuOpen(false)
 
     // --- Pre-run guardrails (cheap click-through confirms; cost/perf safety) ---
-    const raw = tableNames.trim()
+    const raw = deploymentId ? '' : tableNames.trim()
     // Wildcards can silently fan out to a whole schema — confirm intent.
     if (raw.includes('*') && !window.confirm(
       'Wildcard patterns (e.g. catalog.schema.*) can match a large number of tables, '
@@ -156,6 +160,7 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
       include_existing_table_comment: settings.include_existing_table_comment,
       ...(skipCert ? { skip_certified_assets: true } : {}),
       ...(domainConfig ? { domain_config: domainConfig } : {}),
+      ...(deploymentId ? { deployment_id: deploymentId } : {}),
       extra_params: buildExtraParams(),
     }
     if (scope === 'all3') {
@@ -205,7 +210,7 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
   const loadBundles = useCallback(() => {
     setBundlesLoadError(null)
     setBundlesLoading(true)
-    fetch('/api/ontology/bundles')
+    apiFetch('/api/ontology/bundles')
       .then(r => {
         if (!r.ok) throw new Error(`${r.status} ${r.statusText}`)
         return r.json()
@@ -244,15 +249,18 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
       }
     })
     loadBundles()
-    fetch('/api/domain-configs').then(r => r.ok ? r.json() : []).then(setDomainConfigs)
+    apiFetch('/api/domain-configs').then(r => r.ok ? r.json() : []).then(setDomainConfigs)
       .catch(() => setError(prev => prev ? `${prev} | Domain configs could not be loaded` : 'Domain configs could not be loaded'))
-    fetch('/api/jobs/health').then(r => r.ok ? r.json() : null).then(setHealth).catch(() => {})
+    apiFetch('/api/jobs/health').then(r => r.ok ? r.json() : null).then(setHealth).catch(() => {})
     // Has metadata ever been generated here? Non-ok / network error leaves hasRun
     // null (unknown) so the first-run nudge stays silent unless we KNOW it's empty.
-    fetch('/api/metadata/has-run').then(r => r.ok ? r.json() : null)
+    apiFetch('/api/metadata/has-run').then(r => r.ok ? r.json() : null)
       .then(d => { if (d) setHasRun(!!d.has_run) }).catch(() => {})
   }, [loadBundles])
 
+  // 'none' (alias 'off') turns the ontology off end to end; '' means the default
+  // generic ontology (the job's ontology_bundle default).
+  const noOntology = ['none', 'off'].includes((ontologyBundle || '').toLowerCase())
   const hasDomainSource = !!(ontologyBundle || domainConfig)
 
   const generateDomainConfig = async () => {
@@ -263,15 +271,15 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
       fd.append('file', domainGenFile)
       if (domainGenName.trim()) fd.append('name', domainGenName.trim())
       if (domainGenDesc.trim()) fd.append('description', domainGenDesc.trim())
-      const res = await fetch('/api/domain-configs/generate', { method: 'POST', body: fd })
+      const res = await apiFetch('/api/domain-configs/generate', { method: 'POST', body: fd })
       const j = await res.json().catch(() => ({}))
       if (!res.ok) { setDomainGenResult({ error: j.detail || `Request failed (${res.status})` }); return }
       setDomainGenResult(j)
-      const list = await fetch('/api/domain-configs').then(r => r.ok ? r.json() : [])
+      const list = await apiFetch('/api/domain-configs').then(r => r.ok ? r.json() : [])
       setDomainConfigs(list)
       // Auto-select the new taxonomy (domain-only selection: taxonomy, no ontology).
-      setDomainConfig(j.key); setOntologyBundle('')
-      try { localStorage.setItem('dbxmetagen_ontologyBundle', '') } catch {}
+      setDomainConfig(j.key); setOntologyBundle('none')
+      try { localStorage.setItem('dbxmetagen_ontologyBundle', 'none') } catch {}
       setDomainGenFile(null); setDomainGenName('')
     } catch (e) {
       setDomainGenResult({ error: e.message || 'Network error' })
@@ -304,6 +312,9 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
             <span className="input-base block bg-gray-50 text-gray-700 cursor-default">{schemaName || '(not configured)'}</span>
           </div>
           <p className="text-xs text-gray-400 col-span-2">Set before deployment in the project settings.</p>
+        </div>
+        <div className="mt-3">
+          <DeploymentSelect value={deploymentId} onChange={setDeploymentId} />
         </div>
 
         {!simplified && <details className="mt-4 group">
@@ -358,15 +369,15 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
                   </>)
                 })()}
               </label>
-              <select value={ontologyBundle || (domainConfig ? `domain:${domainConfig}` : '')} onChange={e => {
+              <select value={(domainConfig && (!ontologyBundle || noOntology)) ? `domain:${domainConfig}` : ontologyBundle} onChange={e => {
                 const raw = e.target.value
                 if (raw.startsWith('domain:')) {
                   // Domain-only selection: a standalone domain taxonomy with no ontology.
                   // For customers who want domain classification but not a full ontology.
                   const dk = raw.slice('domain:'.length)
                   setDomainConfig(dk)
-                  setOntologyBundle('')
-                  try { localStorage.setItem('dbxmetagen_ontologyBundle', '') } catch {}
+                  setOntologyBundle('none')
+                  try { localStorage.setItem('dbxmetagen_ontologyBundle', 'none') } catch {}
                   return
                 }
                 setOntologyBundle(raw)
@@ -376,7 +387,8 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
                 // curated/formal bundle so we never send a stale invisible override.
                 if (!bundles.find(b => b.key === raw)?.custom) setDomainConfig('')
               }} className="select-base">
-                <option value="">(None — use default domain list only)</option>
+                <option value="">Default (general ontology)</option>
+                <option value="none">None (no ontology)</option>
                 {bundles.length > 0 && (() => {
                   const custom = bundles.filter(b => b.custom)
                   const formal = bundles.filter(b => !b.custom && b.bundle_type === 'formal_ontology')
@@ -516,7 +528,7 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
                       disabled={!!runningAction}
                       onClick={async () => {
                         try {
-                          const resp = await fetch(`/api/ontology/bundles/${ontologyBundle}/rebuild-indexes`, { method: 'POST' })
+                          const resp = await apiFetch(`/api/ontology/bundles/${ontologyBundle}/rebuild-indexes`, { method: 'POST' })
                           const data = await resp.json()
                           if (resp.ok) {
                             loadBundles()
@@ -538,7 +550,7 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
                   fd.append('file', f)
                   fd.append('bundle_name', name)
                   try {
-                    const resp = await fetch('/api/ontology/import', { method: 'POST', body: fd })
+                    const resp = await apiFetch('/api/ontology/import', { method: 'POST', body: fd })
                     const data = await resp.json()
                     if (resp.ok) {
                       loadBundles()
@@ -559,7 +571,7 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
               {/* Domains derive from the selected bundle automatically. The
                   explicit Domain Taxonomy control only surfaces for custom-imported
                   ontologies, which carry entity types but no domain definitions. */}
-              {ontologyBundle && !bundles.find(b => b.key === ontologyBundle)?.custom && (
+              {ontologyBundle && !noOntology && !bundles.find(b => b.key === ontologyBundle)?.custom && (
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-2 flex items-center gap-1.5">
                   Domains come from the selected industry bundle.
                   <InfoTip text="Each ontology bundle carries its own business-domain list, used for domain classification. No separate taxonomy selection is needed. Custom-imported ontologies (.ttl/.owl/.rdf) are the exception — they define entity types but no domains, so they show a taxonomy picker here." />
@@ -607,8 +619,8 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
             </p>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div>
-                <label className="text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5 block">Tables to process</label>
+              <div className={deploymentId ? 'opacity-50 pointer-events-none' : ''} title={deploymentId ? 'Tables come from the selected Deployment' : ''}>
+                <label className="text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5 block">Tables to process{deploymentId && ' (from the Deployment)'}</label>
                 <TableScopePicker value={coreScope} onChange={setCoreScope} allowAll={false} seedTables={[]} />
                 <button onClick={() => setShowPatterns(o => !o)} className="btn-ghost btn-sm mt-1.5 !px-0 text-dbx-teal">
                   <svg className={`w-3 h-3 transition-transform ${showPatterns ? 'rotate-90' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -740,21 +752,21 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
             )}
 
             {!simplified && <p className="text-xs text-slate-500 dark:text-slate-400 mt-2 font-medium">
-              Ontology: {ontologyBundle ? bundles.find(b => b.key === ontologyBundle)?.name || ontologyBundle : <em>None</em>}
-              {' | '}Domains: {domainConfig ? domainConfigs.find(d => d.key === domainConfig)?.name || domainConfig : (ontologyBundle ? 'from selected ontology' : <em>none</em>)}
+              Ontology: {noOntology ? <em>None (off)</em> : (ontologyBundle ? bundles.find(b => b.key === ontologyBundle)?.name || ontologyBundle : 'Default (general)')}
+              {' | '}Domains: {domainConfig ? domainConfigs.find(d => d.key === domainConfig)?.name || domainConfig : ((noOntology || !ontologyBundle) ? 'general taxonomy' : 'from selected ontology')}
             </p>}
             {/* Primary generate: main click runs all 3 modes (KB-enriched by
                 default); the caret dropdown picks all-3 or a single mode. */}
             <div className="flex flex-wrap items-center gap-3 mt-2">
               <div className="relative inline-flex" ref={genMenuRef}>
                 <button onClick={() => runGenerate('all3')}
-                  disabled={!!runningAction || !tableNames.trim()}
+                  disabled={!!runningAction || !(deploymentId || tableNames.trim())}
                   title="Generate all three metadata types (descriptions, sensitivity, and domain). By default, descriptions are generated first and used to enrich sensitivity and domain classification."
                   className={`btn-primary btn-md ${simplified ? '' : 'rounded-r-none'}`}>
                   {(runningAction === 'kb_enriched' || runningAction === 'all3') ? 'Starting...' : 'Generate Metadata'}
                 </button>
                 {!simplified && <button onClick={() => setGenMenuOpen(o => !o)}
-                  disabled={!!runningAction || !tableNames.trim()}
+                  disabled={!!runningAction || !(deploymentId || tableNames.trim())}
                   aria-label="Choose what to generate"
                   className="btn-primary btn-md rounded-l-none border-l border-white/25 px-2">
                   <svg className={`w-4 h-4 transition-transform ${genMenuOpen ? 'rotate-180' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -764,21 +776,21 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
                 {!simplified && genMenuOpen && (
                   <div className="absolute top-full left-0 mt-1 w-64 z-20 card p-1.5 shadow-elevated animate-slide-up">
                     <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 px-2 py-1">Run</p>
-                    <button onClick={() => runGenerate('all3')} disabled={!!runningAction || !tableNames.trim()}
+                    <button onClick={() => runGenerate('all3')} disabled={!!runningAction || !(deploymentId || tableNames.trim())}
                       className="w-full text-left px-2 py-1.5 rounded-md text-sm text-slate-700 dark:text-slate-200 hover:bg-dbx-oat/60 dark:hover:bg-dbx-navy-500 disabled:opacity-50">
                       All three <span className="text-xs text-slate-400">· descriptions · sensitivity · domain</span>
                     </button>
                     <div className="border-t border-dbx-oat-dark/30 dark:border-dbx-navy-400/20 my-1" />
                     <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 px-2 py-1">Just one</p>
-                    <button onClick={() => runGenerate('comment')} disabled={!!runningAction || !tableNames.trim()}
+                    <button onClick={() => runGenerate('comment')} disabled={!!runningAction || !(deploymentId || tableNames.trim())}
                       className="w-full text-left px-2 py-1.5 rounded-md text-sm text-slate-700 dark:text-slate-200 hover:bg-dbx-oat/60 dark:hover:bg-dbx-navy-500 disabled:opacity-50">
                       Descriptions
                     </button>
-                    <button onClick={() => runGenerate('pi')} disabled={!!runningAction || !tableNames.trim()}
+                    <button onClick={() => runGenerate('pi')} disabled={!!runningAction || !(deploymentId || tableNames.trim())}
                       className="w-full text-left px-2 py-1.5 rounded-md text-sm text-slate-700 dark:text-slate-200 hover:bg-dbx-oat/60 dark:hover:bg-dbx-navy-500 disabled:opacity-50">
                       Sensitivity (PII / PHI / PCI)
                     </button>
-                    <button onClick={() => runGenerate('domain')} disabled={!!runningAction || !tableNames.trim() || !hasDomainSource}
+                    <button onClick={() => runGenerate('domain')} disabled={!!runningAction || !(deploymentId || tableNames.trim()) || !hasDomainSource}
                       title={!hasDomainSource ? 'Select an ontology bundle or domain list first' : ''}
                       className="w-full text-left px-2 py-1.5 rounded-md text-sm text-slate-700 dark:text-slate-200 hover:bg-dbx-oat/60 dark:hover:bg-dbx-navy-500 disabled:opacity-50">
                       Business Domain{!hasDomainSource ? ' (needs ontology/domain)' : ''}

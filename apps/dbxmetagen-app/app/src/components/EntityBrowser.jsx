@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo } from 'react'
 import { useCatalogSchemaTables } from '../hooks/useCatalogSchemaTables'
 import { cachedFetchObj, TTL } from '../apiCache'
 import { PageHeader, StatCard } from './ui'
+import OntologyFitWarning from './OntologyFitWarning'
 
 function RoleChips({ roles }) {
   const entries = Object.entries(roles || {}).filter(([, v]) => v > 0)
@@ -290,6 +291,7 @@ export default function EntityBrowser({ onNavigate }) {
               onChange={e => setFilter(e.target.value)}
               className="text-sm rounded-lg border border-slate-300 dark:border-dbx-navy-400 bg-white dark:bg-dbx-navy-600 px-3 py-1.5 w-48"
             />
+      <OntologyFitWarning />
             <button
               onClick={() => setSortBy(s => s === 'confidence' ? 'alpha' : 'confidence')}
               className="text-xs px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-dbx-navy-400 bg-white dark:bg-dbx-navy-600 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-dbx-navy-500 transition-colors"

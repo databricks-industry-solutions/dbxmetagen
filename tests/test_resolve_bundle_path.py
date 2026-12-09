@@ -68,3 +68,10 @@ def test_healthcare_display_name_resolves():
     p = resolve_bundle_path("Healthcare & Life Sciences")
     assert p.endswith("healthcare.yaml")
     assert os.path.exists(p)
+
+
+@pytest.mark.parametrize("name", ["", "  ", "none", "NONE", "off", "none.yaml"])
+def test_empty_and_disabled_names_raise(name):
+    """'' and the reserved 'none'/'off' are not bundle files; callers must not resolve them."""
+    with pytest.raises(ValueError):
+        resolve_bundle_path(name)
