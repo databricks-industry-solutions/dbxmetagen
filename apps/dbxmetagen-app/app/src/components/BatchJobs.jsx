@@ -7,6 +7,7 @@ import { useSharedJobRunner, TERMINAL_STATES, classifyRun } from '../hooks/useJo
 import { useViewMode } from '../hooks/useViewMode'
 import { useCertifiedApplyPolicy } from '../hooks/useCertifiedApplyPolicy'
 import RunEntry from './RunEntry'
+import { useRunIssueSummaries } from '../hooks/useRunIssueSummaries'
 import TableScopePicker, { scopeToTableNames } from './TableScopePicker'
 import DeploymentSelect from './DeploymentSelect'
 
@@ -291,6 +292,8 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
   const coreRuns = runHistory.filter(r => classifyRun(r) === 'core')
   const activeRuns = coreRuns.filter(r => !TERMINAL_STATES.has(r.state))
   const completedRuns = coreRuns.filter(r => TERMINAL_STATES.has(r.state))
+  // Same 50-run cap as Run History below; one lookup covers every page.
+  const runIssues = useRunIssueSummaries(completedRuns.slice(0, 50).map(r => r.run_id))
 
   return (
     <div className="space-y-5">
@@ -875,7 +878,7 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
           const page = Math.min(historyPage, totalPages - 1)
           const pageRuns = capped.slice(page * PAGE_SIZE, page * PAGE_SIZE + PAGE_SIZE)
           return <>
-            {pageRuns.map(r => <RunEntry key={r.run_id} run={r} />)}
+            {pageRuns.map(r => <RunEntry key={r.run_id} run={r} issues={runIssues[String(r.run_id)]} />)}
             {totalPages > 1 && (
               <div className="flex items-center justify-between mt-4 pt-4 border-t border-dbx-oat-dark/30 dark:border-dbx-navy-400/20">
                 <button onClick={() => setHistoryPage(p => Math.max(0, p - 1))} disabled={page === 0}

@@ -2047,6 +2047,66 @@ def _processing_issues_for_run(run_id: int) -> dict:
     }
 
 
+_MAX_ISSUE_RUN_IDS = 50
+
+
+def _parse_run_ids(run_ids: str) -> list[int]:
+    """Comma-separated job run ids -> de-duplicated ints (digits only, max 50)."""
+    out: list[int] = []
+    for part in (run_ids or "").split(","):
+        p = part.strip()
+        if p.isdigit() and int(p) not in out:
+            out.append(int(p))
+    return out[:_MAX_ISSUE_RUN_IDS]
+
+
+@app.get("/api/metadata/processing-issues/runs")
+def get_processing_issues_for_runs(run_ids: str = ""):
+    return _processing_issues_for_runs(run_ids)
+
+
+def _processing_issues_for_runs(run_ids: str) -> dict:
+    """Run History badges: {run_id: summary} for the given runs that had failed or
+    partially generated tables. Runs without issues are omitted.
+
+    One query for a page of runs. It keeps only the latest row per (run, table, mode)
+    and only failed / partial ones, so a 1,000-table run returns just its problem
+    tables, and a table that a task retry fixed is not reported. Returns {} when the
+    log table doesn't exist yet or predates the run_id column.
+    """
+    ids = _parse_run_ids(run_ids)
+    if not ids:
+        return {}
+    id_list = ", ".join(_safe_sql_str(str(i)) for i in ids)
+    q = (
+        f"SELECT * FROM {fq('table_processing_log')} "
+        f"WHERE run_id IN ({id_list}) "
+        "QUALIFY ROW_NUMBER() OVER (PARTITION BY run_id, full_table_name, mode "
+        "ORDER BY _updated_at DESC) = 1 "
+        "AND (status LIKE 'Processing failed%' OR status LIKE 'Partial success%')"
+    )
+    try:
+        rows = execute_sql(q)
+    except HTTPException as e:
+        detail = str(e.detail or "")
+        if e.status_code == 404 or "UNRESOLVED_COLUMN" in detail or "cannot be resolved" in detail:
+            return {}
+        raise
+    by_run: dict[str, list[dict]] = {}
+    for r in rows:
+        by_run.setdefault(str(r.get("run_id")), []).append(r)
+    out = {}
+    for rid, run_rows in by_run.items():
+        issues = _summarize_processing_issues(run_rows)
+        if issues:
+            out[rid] = {
+                "issues": issues,
+                "failed": sum(1 for i in issues if i["kind"] == "failed"),
+                "partial": sum(1 for i in issues if i["kind"] == "partial"),
+            }
+    return out
+
+
 @app.get("/api/metadata/knowledge-base")
 def get_knowledge_base(table_name: Optional[str] = None, schema_name: Optional[str] = None, limit: int = 100):
     _validate_filter(table_name, "table_name")

@@ -745,10 +745,10 @@ def _resolve_column_content_pairs(response, full_table_name, source_columns):
     return pairs
 
 
-# Per-table column coverage from the most recent review_and_generate_metadata() call,
-# keyed by full table name. generate_and_persist_metadata() pops it to report dropped
-# columns in table_processing_log (the return signatures stay unchanged).
-_column_coverage_by_table: Dict[str, Dict[str, Any]] = {}
+# Key under which process_and_add_ddl() returns a table's column coverage in its result
+# dict, for generate_and_persist_metadata() to report dropped columns in
+# table_processing_log (same pattern as "ddl_results").
+_COLUMN_COVERAGE_KEY = "_column_coverage"
 
 # Cap on how many missing column names go into the log row (counts are always exact).
 _MAX_MISSING_COLUMNS_LOGGED = 100
@@ -2807,7 +2807,9 @@ def check_token_length_against_num_words(prompt: str, config: MetadataConfig):
 
 
 def review_and_generate_metadata(
-    config: MetadataConfig, full_table_name: str
+    config: MetadataConfig,
+    full_table_name: str,
+    coverage: Optional[Dict[str, Any]] = None,
 ) -> Tuple[DataFrame, DataFrame]:
     """
     Reviews and generates metadata for a list of tables based on the mode.
@@ -2818,6 +2820,9 @@ def review_and_generate_metadata(
         table_names (str): A list of table names.
         model (str): model name
         mode (str): Mode to determine whether to process 'pi', 'comment', or 'domain'
+        coverage (dict, optional): Accumulator from ``_new_column_coverage()``. When
+            given, it is filled with how many of the table's columns got metadata
+            (comment and pi modes), so the caller can report gaps.
 
     Returns:
         Tuple[DataFrame, DataFrame]: DataFrames containing the generated metadata.
@@ -2838,7 +2843,8 @@ def review_and_generate_metadata(
 
     # Standard flow for comment and pi modes
     responses = get_generated_metadata(config, full_table_name)
-    coverage = _new_column_coverage()
+    if coverage is None:
+        coverage = _new_column_coverage()
     for response in responses:
         tokenized_full_table_name = replace_catalog_name(config, full_table_name)
         if config.mode == "comment":
@@ -2849,7 +2855,6 @@ def review_and_generate_metadata(
             config, column_rows, full_table_name, response, tokenized_full_table_name,
             coverage=coverage,
         )
-    _column_coverage_by_table[full_table_name] = coverage
     if coverage["missing"]:
         logger.error(
             "%s: %d of %d column(s) got no metadata this run (%d chunk(s) refused for "
@@ -3169,7 +3174,10 @@ def process_and_add_ddl(config: MetadataConfig, table_name: str) -> DataFrame:
     Returns:
         DataFrame: The unioned DataFrame with DDL statements added.
     """
-    column_df, table_df = review_and_generate_metadata(config, table_name)
+    coverage = _new_column_coverage()
+    column_df, table_df = review_and_generate_metadata(
+        config, table_name, coverage=coverage
+    )
     column_df = split_and_hardcode_df(column_df, config)
     table_df = split_and_hardcode_df(table_df, config)
 
@@ -3201,6 +3209,8 @@ def process_and_add_ddl(config: MetadataConfig, table_name: str) -> DataFrame:
         print("[override] allow_manual_override=False, skipping overrides")
 
     dfs = add_ddl_to_dfs(config, table_df, column_df, table_name)
+    if config.mode in ("comment", "pi") and isinstance(dfs, dict):
+        dfs[_COLUMN_COVERAGE_KEY] = coverage
     return dfs
 
 
@@ -3926,7 +3936,6 @@ def generate_and_persist_metadata(config: Any) -> None:
     try:
         for table in config.table_names:
             log_dict = {}
-            _column_coverage_by_table.pop(table, None)
             try:
                 logger.info(f"[generate_and_persist_metadata] Processing table {table}...")
 
@@ -3994,7 +4003,9 @@ def generate_and_persist_metadata(config: Any) -> None:
                         "apply_ddl": config.apply_ddl,
                         "_updated_at": str(datetime.now()),
                     }
-                    coverage = _column_coverage_by_table.pop(table, None)
+                    coverage = (
+                        df.get(_COLUMN_COVERAGE_KEY) if isinstance(df, dict) else None
+                    )
                     log_dict["status"] = _apply_column_coverage(status, log_dict, coverage)
                     if log_dict.get("columns_missing"):
                         partial_tables.append((table, log_dict["columns_missing"]))

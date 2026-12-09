@@ -322,9 +322,10 @@ class TestCoverageReachesProcessingLog:
         written = []
 
         def fake_process(config, table):
+            dfs = {"comment_column_df": object(), "comment_table_df": object()}
             if table in coverage_by_table:
-                proc._column_coverage_by_table[table] = coverage_by_table[table]
-            return {"comment_column_df": object(), "comment_table_df": object()}
+                dfs[proc._COLUMN_COVERAGE_KEY] = coverage_by_table[table]
+            return dfs
 
         monkeypatch.setattr(proc, "validate_optional_tables", lambda *a, **k: None)
         monkeypatch.setattr(proc, "table_exists_uc", lambda *a, **k: True)
@@ -356,5 +357,40 @@ class TestCoverageReachesProcessingLog:
         clean = logs["cat.sch.clean"]
         assert clean["status"] == "Table processed (DDL not applied - review mode)"
         assert "columns_missing" not in clean
-        # Popped, so a later run cannot inherit a stale gap.
-        assert "cat.sch.wide" not in proc._column_coverage_by_table
+
+
+class TestCoverageReturnedInResult:
+    """process_and_add_ddl hands the table's coverage back in its result dict."""
+
+    def _run(self, proc, monkeypatch, mode):
+        from types import SimpleNamespace
+
+        def fake_review(config, table, coverage=None):
+            if coverage is not None:
+                proc._record_column_coverage(coverage, ["a", "b", "c"], None)
+            return object(), object()
+
+        monkeypatch.setattr(proc, "review_and_generate_metadata", fake_review)
+        monkeypatch.setattr(proc, "split_and_hardcode_df", lambda df, cfg: df)
+        monkeypatch.setattr(proc, "add_ddl_to_dfs", lambda *a, **k: {f"{mode}_table_df": object()})
+        cfg = SimpleNamespace(mode=mode, allow_manual_override=False)
+        return proc.process_and_add_ddl(cfg, "cat.sch.t")
+
+    def test_comment_mode_carries_coverage(self, proc_mod, monkeypatch):
+        proc, _ = proc_mod
+        dfs = self._run(proc, monkeypatch, "comment")
+        cov = dfs[proc._COLUMN_COVERAGE_KEY]
+        assert cov["expected"] == 3 and cov["missing"] == ["a", "b", "c"]
+        assert cov["refused_chunks"] == 1
+
+    def test_each_call_gets_a_fresh_accumulator(self, proc_mod, monkeypatch):
+        proc, _ = proc_mod
+        first = self._run(proc, monkeypatch, "pi")[proc._COLUMN_COVERAGE_KEY]
+        second = self._run(proc, monkeypatch, "pi")[proc._COLUMN_COVERAGE_KEY]
+        assert first is not second
+        assert second["expected"] == 3
+
+    def test_domain_mode_has_no_coverage(self, proc_mod, monkeypatch):
+        proc, _ = proc_mod
+        dfs = self._run(proc, monkeypatch, "domain")
+        assert proc._COLUMN_COVERAGE_KEY not in dfs

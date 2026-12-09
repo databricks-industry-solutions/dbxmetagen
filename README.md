@@ -907,25 +907,34 @@ succeeds, and the gap is recorded in `table_processing_log`:
 - `columns_expected`, `columns_missing`, and `missing_columns` give the counts and the column names
   (the name list is capped at 100).
 
-Find affected tables from the latest run:
+Find tables that still have gaps. This looks at each table's latest log row, so a table you
+already re-ran successfully drops out of the list:
 
 ```sql
-SELECT full_table_name, mode, columns_missing, columns_expected, missing_columns, _updated_at
+SELECT full_table_name, mode, status, columns_missing, columns_expected, missing_columns, _updated_at
 FROM <catalog>.<schema>.table_processing_log
-WHERE columns_missing > 0
-  AND _updated_at >= date_sub(current_date(), 1)
+QUALIFY ROW_NUMBER() OVER (PARTITION BY full_table_name, mode ORDER BY _updated_at DESC) = 1
+  AND (columns_missing > 0 OR status LIKE 'Processing failed%')
 ORDER BY _updated_at DESC;
 ```
 
-Each row also carries the job's `run_id`. When the app tracks a generation run that finishes with
-failed or partial tables, it shows a notification listing them (including runs that finished in the
-last 24 hours while the app was closed). Failed tables (`status` starting with `Processing failed`)
-are reported the same way.
+Each row also carries the job's `run_id`. In the app, Run History marks every run that had failed
+or partial tables with a "Completed with issues" badge; click it to see the tables. When the app
+tracks a generation run that finishes this way, it also shows a notification (including runs that
+finished in the last 24 hours while the app was closed). Failed tables (`status` starting with
+`Processing failed`) are reported the same way.
 
-**Fix:** re-run those tables. Failures like this are random, so a second run usually fills them.
-Smaller `columns_per_call` values make them less likely. To get notified outside the app, save the
-query above as a [Databricks SQL alert](https://docs.databricks.com/aws/en/sql/user/alerts/) that
-fires when it returns rows. Nothing is set up for you by default.
+**Fix:** re-run those tables: pass the `full_table_name` values from the query above as
+`table_names`. The whole table is regenerated, not just the missing columns, so with `apply_ddl`
+on, the columns that were already fine get new comments too (columns in `metadata_overrides.csv`
+are never sent to the model). Failures like this are random, so a second run usually fills them.
+If a table keeps failing, lower `columns_per_call` (default 10). To get notified outside the app,
+save the query above as a [Databricks SQL alert](https://docs.databricks.com/aws/en/sql/user/alerts/)
+that fires when it returns rows. Nothing is set up for you by default.
+
+Tables with column gaps stay `completed` in the control table, so
+`include_previously_failed_tables` does not pick them up; only tables that threw an error are
+marked `failed`.
 
 ### Known Limitations
 
