@@ -62,7 +62,7 @@ resources:
         - name: domain_config_path
           default: ""
         - name: sample_size
-          default: "50"
+          default: "5"
         - name: include_lineage
           default: "false"
         - name: model

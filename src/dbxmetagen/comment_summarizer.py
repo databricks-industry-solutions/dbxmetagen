@@ -3,7 +3,7 @@ import json
 from typing import Dict, Any
 from openai.types.chat.chat_completion import ChatCompletion
 from dbxmetagen.config import MetadataConfig
-from dbxmetagen.error_handling import exponential_backoff
+from dbxmetagen.error_handling import backoff_for, is_retryable
 from dbxmetagen.chat_client import ChatClientFactory
 
 
@@ -42,9 +42,9 @@ class TableCommentSummarizer:
                 temperature=temperature,
             )
         except Exception as e:
-            if retries < max_retries:
-                print(f"Error: {e}. Retrying in {2 ** retries} seconds...")
-                exponential_backoff(retries)
+            if retries < max_retries and is_retryable(e):
+                print(f"Error: {e}. Retry {retries + 1}/{max_retries}...")
+                backoff_for(e, retries)
                 return self._get_chat_completion(
                     config,
                     prompt_content,
