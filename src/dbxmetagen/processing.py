@@ -56,7 +56,7 @@ from dbxmetagen.config import MetadataConfig
 from dbxmetagen.databricks_utils import quote_fqn
 from dbxmetagen.table_filter import is_infrastructure_table
 from dbxmetagen.sampling import determine_sampling_ratio
-from dbxmetagen.prompts import Prompt, PIPrompt, CommentPrompt, PromptFactory
+from dbxmetagen.prompts import Prompt, PIPrompt, CommentPrompt, PromptFactory, TableContext
 from dbxmetagen.error_handling import exponential_backoff, validate_csv
 from dbxmetagen.comment_summarizer import TableCommentSummarizer
 from dbxmetagen.metadata_generator import (
@@ -195,6 +195,13 @@ def count_df_columns(df: DataFrame) -> int:
     Count the number of columns in a spark dataframe and return.
     """
     return len(df.columns)
+
+
+def chunk_column_names(columns: List[str], columns_per_call: int = 5) -> List[List[str]]:
+    """Split column names into consecutive groups of ``columns_per_call``."""
+    per_call = max(1, int(columns_per_call))
+    columns = list(columns)
+    return [columns[i:i + per_call] for i in range(0, len(columns), per_call)]
 
 
 def chunk_df(df: DataFrame, columns_per_call: int = 5) -> List[DataFrame]:
@@ -450,6 +457,135 @@ def sample_df(
 
     logger.info(f"Filtering {result_rows} result rows down to {sample_size} rows...")
     return filtered_df.limit(sample_size)
+
+
+# Pool of candidate rows pulled to the driver once per table. The pool only has
+# to hold enough rows for every chunk to find sample_size mostly-non-null rows,
+# so it is sample_size*20 rows, capped by a cell budget for wide tables (strings
+# are also length-capped in Spark first). With cell truncation disabled, cells
+# are unbounded, so the pool stays minimal.
+_SAMPLE_POOL_CELL_BUDGET = 50_000
+_SAMPLE_POOL_FACTOR = 20
+
+
+def _sample_pool_rows(sample_size: int, ncols: int, cells_capped: bool = True) -> int:
+    floor = sample_size * 5
+    if not cells_capped:
+        return floor
+    return min(sample_size * _SAMPLE_POOL_FACTOR,
+               max(floor, _SAMPLE_POOL_CELL_BUDGET // max(ncols, 1)))
+
+
+def _cap_string_columns(df: DataFrame, char_cap: int) -> DataFrame:
+    """Truncate string columns in Spark before collecting, to bound transfer size.
+
+    The prompt applies its own (tighter) word/char truncation later, so a cap well
+    above that limit doesn't change prompt content. Falls back to the untouched
+    DataFrame if the schema can't be read.
+    """
+    try:
+        dtypes = df.dtypes
+    except Exception as e:  # noqa: BLE001 -- truncation is only an optimisation
+        logger.debug("Skipping pre-collect string truncation: %s", e)
+        return df
+    if not any(t == "string" for _, t in dtypes):
+        return df
+    exprs = [
+        expr(f"substring(`{c.replace('`', '``')}`, 1, {int(char_cap)}) AS `{c.replace('`', '``')}`")
+        if t == "string" else col(f"`{c.replace('`', '``')}`")
+        for c, t in dtypes
+    ]
+    return df.select(*exprs)
+
+
+def _collect_object_pdf(df: DataFrame, columns: List[str]) -> pd.DataFrame:
+    """Collect rows into an object-dtype pandas frame, preserving Python values.
+
+    ``toPandas()`` turns an integer column containing any null into float64, so a
+    whole-table pool would render ids as ``123.0`` (and lose precision above
+    2**53) even for chunks whose chosen rows have no nulls. Collecting Rows keeps
+    ints exact; values then format the same as the old per-chunk ``toPandas()``
+    of null-free rows.
+    """
+    rows = df.collect()
+    return pd.DataFrame([tuple(r) for r in rows], columns=columns, dtype=object)
+
+
+def sample_table_pdf(
+    df: DataFrame, nrows: int, config: MetadataConfig,
+) -> pd.DataFrame:
+    """Pull one pool of sample rows for ALL columns of a table, as pandas.
+
+    Replaces per-chunk Spark sampling: the old path ran a random sample plus a
+    null-filter count() and a toPandas() for every column chunk, each of which
+    re-scanned the source table. This runs a single collect per table; the
+    per-chunk null filtering is then done in pandas by ``select_chunk_rows``.
+
+    Federation mode (and tables smaller than the sample) use LIMIT, as before:
+    ``sample()`` does not push down through JDBC.
+    """
+    sample_size = int(config.sample_size)
+    columns = list(df.columns)
+    if sample_size <= 0:
+        return pd.DataFrame(columns=columns)
+
+    cells_capped = bool(getattr(config, "limit_prompt_based_on_cell_len", False))
+    if cells_capped:
+        word_limit = int(getattr(config, "word_limit_per_cell", 100))
+        # 2x the prompt's own char limit: enough headroom that the later word
+        # truncation sees the same leading words.
+        df = _cap_string_columns(df, 2 * word_limit * 10)
+
+    if getattr(config, "federation_mode", False) or nrows < sample_size:
+        return _collect_object_pdf(df.limit(sample_size), columns)
+
+    pool_rows = _sample_pool_rows(sample_size, len(columns), cells_capped)
+    # Size the Bernoulli fraction to the pool (with 20% headroom) so the sample is
+    # spread over the whole table and limit() only trims the overflow, rather than
+    # keeping just the first partitions of a much larger sample.
+    fraction = determine_sampling_ratio(nrows, int(pool_rows * 1.2))
+    try:
+        pool = _collect_object_pdf(
+            df.sample(withReplacement=False, fraction=fraction).limit(pool_rows), columns
+        )
+    except Exception as e:  # noqa: BLE001 -- mirror old sample_df fallback
+        logger.warning("Sample pool collect failed (%s); falling back to first rows", e)
+        return _collect_object_pdf(df.limit(sample_size), columns)
+    if len(pool) < sample_size:
+        # Random sample came back short (small table / unlucky draw): mirror the
+        # old fallback of taking the first rows.
+        logger.warning(
+            "Sample pool has %d rows (< %d); using first rows instead", len(pool), sample_size,
+        )
+        return _collect_object_pdf(df.limit(sample_size), columns)
+    return pool
+
+
+def select_chunk_rows(
+    pool: pd.DataFrame, chunk_columns: List[str], sample_size: int,
+) -> pd.DataFrame:
+    """Pick up to ``sample_size`` rows for one column chunk from the table pool.
+
+    Same rule as the old per-chunk Spark filter: prefer rows where fewer than
+    half of the chunk's columns are null; if too few qualify, fall back to the
+    first rows regardless of nulls.
+    """
+    sub = pool[list(chunk_columns)]
+    if sample_size <= 0:
+        return sub.head(0).copy()
+    threshold = max(1, len(chunk_columns) // 2)
+    # Count only real nulls (None), like Spark isNull(): a NaN double is a value.
+    null_counts = sub.apply(lambda c: c.map(lambda v: v is None)).sum(axis=1)
+    filtered = sub[null_counts < threshold]
+    if len(filtered) < sample_size:
+        if len(sub) > sample_size:
+            logger.warning(
+                "Not enough non-NULL rows, returning available rows, despite large "
+                "proportion of NULLs. Result rows: %s vs sample size: %s",
+                len(filtered), sample_size,
+            )
+        return sub.head(sample_size).reset_index(drop=True)
+    return filtered.head(sample_size).reset_index(drop=True)
 
 
 def append_table_row(
@@ -1370,6 +1506,29 @@ def claim_table(table_name: str, config: MetadataConfig, max_retries: int = 3) -
     return False
 
 
+def _sql_str(value) -> str:
+    """Escape a value for a single-quoted SQL literal."""
+    return "" if value is None else str(value).replace("'", "''")
+
+
+def _control_row_owner_predicate(table_name: str, config: MetadataConfig) -> str:
+    """WHERE clause selecting this task's control row for a table.
+
+    With a task_id (concurrent tasks), only a row this task claimed (or one left
+    unclaimed) matches. Without one, claim_table never writes a claim, so the row
+    is matched by table + mode alone.
+    """
+    mode = config.mode or "comment"
+    pred = (
+        f"table_name = '{_sql_str(table_name)}' "
+        f"AND (_mode = '{_sql_str(mode)}' OR _mode IS NULL)"
+    )
+    task_id = getattr(config, "task_id", None)
+    if task_id:
+        pred += f" AND (_claimed_by = '{_sql_str(task_id)}' OR _claimed_by IS NULL)"
+    return pred
+
+
 def mark_table_completed(table_name: str, config: MetadataConfig) -> None:
     """
     Mark a table as completed in the control table.
@@ -1383,25 +1542,26 @@ def mark_table_completed(table_name: str, config: MetadataConfig) -> None:
     control_table = (
         f"{config.catalog_name}.{config.schema_name}.{formatted_control_table}"
     )
-    mode = config.mode or "comment"
 
-    # UPDATE: Transition a table's control row to 'completed' and release the
-    # claim (_claimed_by = NULL). Scoped to this run_id to avoid accidentally
-    # completing a row from a different concurrent run.
-    # WHY: Marks the table as done so other pipeline stages (KB build, analytics)
-    # know generation finished. Releasing the claim allows timeout-based recovery
-    # to skip this table rather than re-claiming it.
-    # TRADEOFFS: The run_id filter means if a task dies and is retried with a new
-    # run_id, the old row stays in_progress until timeout. This is intentional --
-    # the timeout-based recovery in claim_table handles this case.
+    # UPDATE: Transition a table's control row to 'completed', soft-delete it
+    # (_deleted_at), release the claim, and stamp the current _run_id.
+    # WHY: This is the single completion write per table (log_metadata_generation
+    # used to issue a second, overlapping UPDATE via mark_as_deleted). Rows are
+    # matched by ownership, not _run_id: a table re-queued from an earlier run
+    # (include_previously_failed_tables / abandoned claims) still carries that
+    # run's _run_id, so a _run_id filter silently matched nothing. Stamping the
+    # current _run_id lets run-scoped cleanup find the row afterwards.
+    # TRADEOFFS: With a task_id, only the claim owner (or an unclaimed row) is
+    # updated, so a task whose claim timed out and was taken over cannot
+    # overwrite the new owner's state.
     update_query = f"""
     UPDATE {control_table}
     SET _status = 'completed',
         _claimed_by = NULL,
-        _updated_at = current_timestamp()
-    WHERE table_name = '{table_name}'
-      AND _run_id = '{config.run_id}'
-      AND (_mode = '{mode}' OR _mode IS NULL)
+        _deleted_at = current_timestamp(),
+        _updated_at = current_timestamp(),
+        _run_id = '{_sql_str(config.run_id)}'
+    WHERE {_control_row_owner_predicate(table_name, config)}
     """
     spark.sql(update_query)
     logger.info(f"Marked table {table_name} as completed")
@@ -1423,7 +1583,6 @@ def mark_table_failed(
     control_table = (
         f"{config.catalog_name}.{config.schema_name}.{formatted_control_table}"
     )
-    mode = config.mode or "comment"
 
     # Escape single quotes in error message to prevent SQL injection
     safe_error = error_message.replace("'", "''") if error_message else None
@@ -1432,7 +1591,9 @@ def mark_table_failed(
     # UPDATE: Transition a table's control row to 'failed' and optionally record
     # the error message. Does NOT release the claim -- the table remains claimed
     # so it won't be re-processed in this run. A subsequent run with a new run_id
-    # (or timeout expiry) will allow re-claiming.
+    # (or timeout expiry) will allow re-claiming. Matched by ownership rather than
+    # _run_id (see mark_table_completed): a re-queued row from an earlier run
+    # would otherwise never be marked failed and stay 'in_progress'.
     # WHY: Failed tables need to be distinguishable from completed and in-progress
     # ones so the pipeline can report accurate success/failure counts.
     # TRADEOFFS: Keeping the claim on failure prevents immediate retry within the
@@ -1441,10 +1602,9 @@ def mark_table_failed(
     update_query = f"""
     UPDATE {control_table}
     SET _status = 'failed',
-        _updated_at = current_timestamp(){error_clause}
-    WHERE table_name = '{table_name}'
-      AND _run_id = '{config.run_id}'
-      AND (_mode = '{mode}' OR _mode IS NULL)
+        _updated_at = current_timestamp(),
+        _run_id = '{_sql_str(config.run_id)}'{error_clause}
+    WHERE {_control_row_owner_predicate(table_name, config)}
     """
     spark.sql(update_query)
     logger.warning(
@@ -1513,16 +1673,66 @@ def output_df_pandas_to_tsv(df, output_file):
     )
 
 
+_REVIEW_TSV_FLUSH_EVERY = 25
+_files_client = None
+
+
+def _get_files_client():
+    """WorkspaceClient reused for review-TSV uploads (it refreshes its own auth)."""
+    global _files_client
+    if _files_client is None:
+        from databricks.sdk import WorkspaceClient
+
+        _files_client = WorkspaceClient()
+    return _files_client
+
+
+def flush_review_tsv(config) -> bool:
+    """Upload the run's local review TSV to its volume path if it has new rows.
+
+    Returns True when an upload (or the direct-write fallback) succeeded. Never
+    raises: a failed review-file upload must not fail metadata generation, which
+    is already persisted in metadata_generation_log.
+    """
+    pending = getattr(config, "_review_tsv_pending", None)
+    if not pending or not getattr(config, "_review_tsv_unflushed", 0):
+        return False
+    local_path, output_file = pending
+    try:
+        with open(local_path, "rb") as src_file:
+            file_content = src_file.read()
+    except Exception as e:  # noqa: BLE001
+        print(f"Review TSV flush skipped, cannot read {local_path}: {e}")
+        return False
+    try:
+        # Files API upload creates parent directories.
+        _get_files_client().files.upload(output_file, file_content, overwrite=True)
+        print(f"Successfully wrote TSV file to: {output_file}")
+    except Exception as upload_error:  # noqa: BLE001
+        print(f"WorkspaceClient upload failed: {upload_error}")
+        print("Attempting direct file write fallback...")
+        try:
+            create_folder_if_not_exists(os.path.dirname(output_file))
+            with open(output_file, "wb") as dest_file:
+                dest_file.write(file_content)
+            print(f"Successfully wrote TSV file via fallback: {output_file}")
+        except Exception as e:  # noqa: BLE001
+            print(f"Error writing review TSV to '{output_file}': {e}")
+            return False
+    config._review_tsv_unflushed = 0
+    return True
+
+
 def _export_table_to_tsv(df, config):
     """
-    Reads a table from Databricks, writes it as a TSV file to a volume, and drops the original table.
+    Appends one table's metadata rows to the run's review TSV in a volume.
 
     Args:
         df: Spark DataFrame to export.
         config: Configuration object containing catalog_name, schema_name, mode, current_user, volume_name, etc.
 
     Returns:
-        str: Table name if operation was successful, False otherwise.
+        str: Output file path if the operation was successful, False otherwise.
     """
     try:
         required_attrs = ["catalog_name", "schema_name", "mode", "volume_name"]
@@ -1543,8 +1753,6 @@ def _export_table_to_tsv(df, config):
 
         filename = f"review_metadata_{config.mode}_{config.log_timestamp}.tsv"
         local_path = f"/local_disk0/tmp/{filename}"
-        # Use unique temp table name for concurrent job safety
-        table_name = config.get_temp_metadata_log_table_name()
         volume_path = (
             f"/Volumes/{config.catalog_name}/{config.schema_name}/{config.volume_name}"
         )
@@ -1554,70 +1762,32 @@ def _export_table_to_tsv(df, config):
         output_file = (
             f"{folder_path}review_metadata_{config.mode}_{config.log_timestamp}.tsv"
         )
+        # Keep one target per run, even if the run crosses midnight.
+        pending = getattr(config, "_review_tsv_pending", None)
+        if pending and pending[0] == local_path:
+            output_file = pending[1]
 
+        print(f"Appending to review TSV (uploaded to {output_file})")
+
+        # No staging table: the TSV is built from this DataFrame directly (one
+        # table's metadata rows, small). A temp Delta table used to be appended
+        # here but was never read -- only dropped in main.cleanup_resources, which
+        # still drops it to clean up after older versions.
         try:
-            create_folder_if_not_exists(folder_path)
-        except Exception as e:
-            print(f"Error creating output directory '{folder_path}': {str(e)}")
-            return False
-
-        try:
-            row_count = df.count()
-        except Exception as e:
-            print(f"Error counting rows in DataFrame: {str(e)}")
-            return False
-        if row_count == 0:
-            print("Warning: Table is empty")
-
-        print(f"Writing to TSV file: {output_file}")
-
-        # APPEND: Write the metadata export DataFrame to a temp Delta table before
-        # converting to TSV and uploading to a volume. The temp table acts as a
-        # staging area so the TSV export can read via Spark SQL.
-        # WHY: Direct DataFrame-to-TSV requires pandas, which can OOM on large
-        # tables. Staging through Delta lets us use Spark's distributed write.
-        # TRADEOFFS: Creates a transient Delta table that must be cleaned up.
-        # A direct .toPandas().to_csv() would be simpler for small datasets.
-        try:
-            df.write.mode("append").saveAsTable(table_name)
-        except Exception as e:
-            print(f"Error writing Spark DataFrame to table '{table_name}': {str(e)}")
-            return False
-
-        try:
-            # Write to local temp file first
+            # Append locally; the volume copy is refreshed by flush_review_tsv every
+            # _REVIEW_TSV_FLUSH_EVERY tables and at the end of the run. Uploading
+            # the whole (growing) file after every table was quadratic in tables.
             output_df_pandas_to_tsv(df, local_path)
-
-            # Use Databricks SDK WorkspaceClient for proper Unity Catalog volume writing
-            try:
-                from databricks.sdk import WorkspaceClient
-
-                w = WorkspaceClient()
-
-                # Read the local file content
-                with open(local_path, "rb") as src_file:
-                    file_content = src_file.read()
-
-                # Upload to Unity Catalog volume using WorkspaceClient (creates directories automatically)
-                w.files.upload(output_file, file_content, overwrite=True)
-                print(f"Successfully wrote TSV file to: {output_file}")
-
-            except Exception as upload_error:
-                print(f"WorkspaceClient upload failed: {upload_error}")
-                # Fallback: try direct file write
-                print("Attempting direct file write fallback...")
-                with open(local_path, "r", encoding="utf-8") as src_file:
-                    tsv_content = src_file.read()
-                with open(output_file, "w", encoding="utf-8") as dest_file:
-                    dest_file.write(tsv_content)
-                print(f"Successfully wrote TSV file via fallback: {output_file}")
-
         except Exception as e:
-            print(f"Error writing DataFrame to TSV file '{output_file}': {str(e)}")
+            print(f"Error writing DataFrame to TSV file '{local_path}': {str(e)}")
             return False
+        config._review_tsv_pending = (local_path, output_file)
+        config._review_tsv_unflushed = getattr(config, "_review_tsv_unflushed", 0) + 1
+        if config._review_tsv_unflushed >= _REVIEW_TSV_FLUSH_EVERY:
+            flush_review_tsv(config)
 
         print("Export completed successfully...")
-        return table_name
+        return output_file
 
     except ValueError as ve:
         print(f"ValueError: {str(ve)}")
@@ -1768,15 +1938,15 @@ def log_metadata_generation(
     # APPEND: Write the unified metadata generation results (comments, PI, domain)
     # to metadata_generation_log with mergeSchema=true. The DataFrame may contain
     # multiple rows per table (one per column chunk, DDL statement, etc.). After
-    # logging, marks the table as completed in the control table via mark_as_deleted.
     # WHY: This is the primary output of the metadata generation pipeline. The KB
     # builder, ontology discoverer, and FK predictor all read from this log table.
     # TRADEOFFS: Same as write_to_log_table -- append-only with latest-per-table
     # reads. mergeSchema handles column additions between versions.
+    # The control-table completion write happens once, in
+    # generate_and_persist_metadata (mark_table_completed), after this returns.
     df.write.mode("append").option("mergeSchema", "true").saveAsTable(
         f"{config.catalog_name}.{config.schema_name}.metadata_generation_log"
     )
-    mark_as_deleted(table_name, config)
 
 
 def set_protected_classification(df: DataFrame, config: MetadataConfig) -> DataFrame:
@@ -2047,8 +2217,6 @@ def create_and_persist_ddl(
                 table_df_ordered = table_df.select(*expected_columns)
                 column_df_ordered = column_df.select(*expected_columns)
 
-                table_count = table_df_ordered.count()
-                column_count = column_df_ordered.count()
                 unioned_df = table_df_ordered.union(column_df_ordered)
             elif table_df is not None:
                 unioned_df = table_df
@@ -2577,13 +2745,18 @@ def get_generated_metadata_data_aware(
         nrows = 0
     else:
         nrows = df.count()
-    chunked_dfs = chunk_df(df, config.columns_per_call)
-    for i, chunk in enumerate(chunked_dfs):
-        sampled_chunk = sample_df(
-            chunk, nrows, config.sample_size,
-            federation_mode=getattr(config, "federation_mode", False),
+    column_chunks = chunk_column_names(df.columns, config.columns_per_call)
+    # One sample read for the whole table; chunks are sliced from it in pandas.
+    pool = sample_table_pdf(df, nrows, config) if column_chunks else None
+    chat_response = None
+    # Table-level lookups (tags, constraints, comment, KB, ontology, ...) are
+    # fetched once and shared by every chunk's prompt.
+    table_context = TableContext()
+    for i, chunk_columns in enumerate(column_chunks):
+        sampled_chunk = select_chunk_rows(pool, chunk_columns, int(config.sample_size))
+        prompt = PromptFactory.create_prompt(
+            config, sampled_chunk, full_table_name, table_context=table_context
         )
-        prompt = PromptFactory.create_prompt(config, sampled_chunk, full_table_name)
         if getattr(config, "use_kb_comments", False):
             prompt.enrich_from_knowledge_base()
         if getattr(config, "use_ontology_context", False):
@@ -2595,18 +2768,22 @@ def get_generated_metadata_data_aware(
             prompt.enrich_from_customer_context(_customer_context_cache)
         prompt_messages = prompt.create_prompt_template()
         check_token_length_against_num_words(prompt_messages, config)
-        if config.registered_model_name != "default":
-            chat_response = call_registered_model(config)
-        else:
-            chat_response = MetadataGeneratorFactory.create_generator(config)
+        # One generator (and so one chat client) per table, reused across chunks.
+        # Building it can mean a WorkspaceClient + auth round trip; per-table rather
+        # than per-run because the client holds a bearer token captured at init.
+        if chat_response is None:
+            if config.registered_model_name != "default":
+                chat_response = call_registered_model(config)
+            else:
+                chat_response = MetadataGeneratorFactory.create_generator(config)
         response, _ = chat_response.get_responses(
             prompt_messages, prompt.prompt_content
         )
         # Carry the chunk's REAL column names on the response so append_column_rows() can
-        # resolve LLM descriptions to columns by name (not by position). `chunk` (pre-sampling)
+        # resolve LLM descriptions to columns by name (not by position). `chunk_columns`
         # holds the true column names for this chunk. Never let name-capture break generation.
         try:
-            response._source_columns = list(chunk.columns)
+            response._source_columns = list(chunk_columns)
         except Exception:
             logger.debug("Could not capture source columns for %s chunk %d", full_table_name, i)
         # Store presidio results with the response for PI mode
@@ -3418,7 +3595,8 @@ def get_protected_classification_for_table(table_classification: str) -> str:
 
 def summarize_table_content(table_df, config, table_name):
     """Create a new completion class for this."""
-    if table_df.count() > 1:
+    n_rows = table_df.count()
+    if n_rows > 1:
         summarizer = TableCommentSummarizer(config, table_df)
         summary = summarizer.summarize_comments(table_name)
 
@@ -3429,7 +3607,7 @@ def summarize_table_content(table_df, config, table_name):
 
         summary_df = table_df.limit(1).withColumn("column_content", lit(summary))
         return summary_df
-    if table_df.count() == 1:
+    if n_rows == 1:
         return table_df
     raise ValueError("No table rows found during summarization...")
 
@@ -3728,150 +3906,159 @@ def generate_and_persist_metadata(config: Any) -> None:
     skipped_tables = []
     partial_tables = []
 
-    for table in config.table_names:
-        log_dict = {}
-        _column_coverage_by_table.pop(table, None)
-        try:
-            logger.info(f"[generate_and_persist_metadata] Processing table {table}...")
+    # Pin the review-file timestamp once per run (it was set lazily on first export).
+    if not getattr(config, "log_timestamp", None):
+        config.log_timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
 
-            # Attempt to claim table for concurrent task safety
-            if config.control_table and not claim_table(table, config):
-                logger.info(
-                    f"[generate_and_persist_metadata] Skipping {table} - claimed by another task"
-                )
-                skipped_tables.append(table)
-                continue
-
-            if not table_exists_uc(spark, table):
-                msg = f"Table {table} does not exist. Deleting from control table and skipping..."
-                logger.warning(f"[generate_and_persist_metadata] {msg}")
-                mark_as_deleted(table, config)
-                log_dict = {
-                    "full_table_name": table,
-                    "status": "Table does not exist",
-                    "user": sanitize_user_identifier(config.current_user),
-                    "mode": config.mode,
-                    "apply_ddl": config.apply_ddl,
-                    "_updated_at": str(datetime.now()),
-                }
-            else:
-                df = process_and_add_ddl(config, table)
-
-                if not df or (
-                    isinstance(df, dict) and "_skip_reason" in df and len(df) == 1
-                ):
-                    skip_reason = (
-                        df.get("_skip_reason", "unknown")
-                        if isinstance(df, dict)
-                        else "unknown"
-                    )
-                    status = f"Skipped - {skip_reason}"
-                    logger.warning(
-                        "[generate_and_persist_metadata] %s skipped: %s",
-                        table,
-                        skip_reason,
-                    )
-                else:
-                    logger.info(
-                        f"[generate_and_persist_metadata] Generating and persisting ddl for {table}..."
-                    )
-                    create_and_persist_ddl(df, config, table)
-                    if config.apply_ddl or config.apply_tags:
-                        status = "Table processed"
-                    else:
-                        status = "Table processed (DDL not applied - review mode)"
-
-                if df and (config.apply_ddl or config.apply_tags) and "ddl_results" in df:
-                    ddl_results = df["ddl_results"]
-                    if ddl_results.get("failed_count", 0) > 0:
-                        missing_tags = ddl_results.get("missing_tags", [])
-                        if missing_tags:
-                            status = f"Partial success - Missing governance tags: {', '.join(missing_tags)}"
-                        else:
-                            status = f"Partial success - {ddl_results['failed_count']} DDL statements failed"
-
-                log_dict = {
-                    "full_table_name": table,
-                    "status": status,
-                    "user": sanitize_user_identifier(config.current_user),
-                    "mode": config.mode,
-                    "apply_ddl": config.apply_ddl,
-                    "_updated_at": str(datetime.now()),
-                }
-                coverage = _column_coverage_by_table.pop(table, None)
-                log_dict["status"] = _apply_column_coverage(status, log_dict, coverage)
-                if log_dict.get("columns_missing"):
-                    partial_tables.append((table, log_dict["columns_missing"]))
-
-                # Mark table as completed in control table
-                if config.control_table:
-                    mark_table_completed(table, config)
-
-        except TableProcessingError as tpe:
-            logger.error(
-                f"[generate_and_persist_metadata] TableProcessingError for {table}: {tpe}"
-            )
-            log_dict = {
-                "full_table_name": table,
-                "status": f"Processing failed: {tpe}",
-                "user": sanitize_user_identifier(config.current_user),
-                "mode": config.mode,
-                "apply_ddl": config.apply_ddl,
-                "_updated_at": str(datetime.now()),
-            }
-            if config.control_table:
-                try:
-                    mark_table_failed(table, config, str(tpe))
-                except Exception as ct_err:
-                    logger.warning(
-                        "Could not update control table for %s: %s", table, ct_err
-                    )
-
-        except Exception as e:
-            concise_error = extract_concise_error(e)
-            logger.error(
-                "[generate_and_persist_metadata] Error for %s: %s", table, concise_error
-            )
-
-            log_dict = {
-                "full_table_name": table,
-                "status": f"Processing failed: {concise_error}",
-                "user": sanitize_user_identifier(config.current_user),
-                "mode": config.mode,
-                "apply_ddl": config.apply_ddl,
-                "_updated_at": str(datetime.now()),
-            }
-            if config.control_table:
-                try:
-                    mark_table_failed(table, config, concise_error)
-                except Exception as ct_err:
-                    logger.warning(
-                        "Could not update control table for %s: %s", table, ct_err
-                    )
-
-        finally:
-            # Tag the row with the job run so the app can show per-run notifications for
-            # failed / partial tables (jobs pass {{job.run_id}}; local runs get a UUID).
-            run_id = getattr(config, "run_id", None)
-            if log_dict and run_id:
-                log_dict.setdefault("run_id", str(run_id))
+    try:
+        for table in config.table_names:
+            log_dict = {}
+            _column_coverage_by_table.pop(table, None)
             try:
-                logger.debug("Writing to log table...")
-                write_to_log_table(
-                    log_dict,
-                    f"{config.catalog_name}.{config.schema_name}.table_processing_log",
-                )
-                logger.info(
-                    "[generate_and_persist_metadata] Log written for table %s.", table
-                )
-            except Exception as log_err:
-                concise_log_err = extract_concise_error(log_err)
+                logger.info(f"[generate_and_persist_metadata] Processing table {table}...")
+
+                # Attempt to claim table for concurrent task safety
+                if config.control_table and not claim_table(table, config):
+                    logger.info(
+                        f"[generate_and_persist_metadata] Skipping {table} - claimed by another task"
+                    )
+                    skipped_tables.append(table)
+                    continue
+
+                if not table_exists_uc(spark, table):
+                    msg = f"Table {table} does not exist. Deleting from control table and skipping..."
+                    logger.warning(f"[generate_and_persist_metadata] {msg}")
+                    mark_as_deleted(table, config)
+                    log_dict = {
+                        "full_table_name": table,
+                        "status": "Table does not exist",
+                        "user": sanitize_user_identifier(config.current_user),
+                        "mode": config.mode,
+                        "apply_ddl": config.apply_ddl,
+                        "_updated_at": str(datetime.now()),
+                    }
+                else:
+                    df = process_and_add_ddl(config, table)
+
+                    if not df or (
+                        isinstance(df, dict) and "_skip_reason" in df and len(df) == 1
+                    ):
+                        skip_reason = (
+                            df.get("_skip_reason", "unknown")
+                            if isinstance(df, dict)
+                            else "unknown"
+                        )
+                        status = f"Skipped - {skip_reason}"
+                        logger.warning(
+                            "[generate_and_persist_metadata] %s skipped: %s",
+                            table,
+                            skip_reason,
+                        )
+                    else:
+                        logger.info(
+                            f"[generate_and_persist_metadata] Generating and persisting ddl for {table}..."
+                        )
+                        create_and_persist_ddl(df, config, table)
+                        if config.apply_ddl or config.apply_tags:
+                            status = "Table processed"
+                        else:
+                            status = "Table processed (DDL not applied - review mode)"
+
+                    if df and (config.apply_ddl or config.apply_tags) and "ddl_results" in df:
+                        ddl_results = df["ddl_results"]
+                        if ddl_results.get("failed_count", 0) > 0:
+                            missing_tags = ddl_results.get("missing_tags", [])
+                            if missing_tags:
+                                status = f"Partial success - Missing governance tags: {', '.join(missing_tags)}"
+                            else:
+                                status = f"Partial success - {ddl_results['failed_count']} DDL statements failed"
+
+                    log_dict = {
+                        "full_table_name": table,
+                        "status": status,
+                        "user": sanitize_user_identifier(config.current_user),
+                        "mode": config.mode,
+                        "apply_ddl": config.apply_ddl,
+                        "_updated_at": str(datetime.now()),
+                    }
+                    coverage = _column_coverage_by_table.pop(table, None)
+                    log_dict["status"] = _apply_column_coverage(status, log_dict, coverage)
+                    if log_dict.get("columns_missing"):
+                        partial_tables.append((table, log_dict["columns_missing"]))
+
+                    # Mark table as completed in control table
+                    if config.control_table:
+                        mark_table_completed(table, config)
+
+            except TableProcessingError as tpe:
                 logger.error(
-                    "[generate_and_persist_metadata] Failed to write log for %s: %s",
-                    table,
-                    concise_log_err,
+                    f"[generate_and_persist_metadata] TableProcessingError for {table}: {tpe}"
                 )
-            logger.info("Finished processing table %s.", table)
+                log_dict = {
+                    "full_table_name": table,
+                    "status": f"Processing failed: {tpe}",
+                    "user": sanitize_user_identifier(config.current_user),
+                    "mode": config.mode,
+                    "apply_ddl": config.apply_ddl,
+                    "_updated_at": str(datetime.now()),
+                }
+                if config.control_table:
+                    try:
+                        mark_table_failed(table, config, str(tpe))
+                    except Exception as ct_err:
+                        logger.warning(
+                            "Could not update control table for %s: %s", table, ct_err
+                        )
+
+            except Exception as e:
+                concise_error = extract_concise_error(e)
+                logger.error(
+                    "[generate_and_persist_metadata] Error for %s: %s", table, concise_error
+                )
+
+                log_dict = {
+                    "full_table_name": table,
+                    "status": f"Processing failed: {concise_error}",
+                    "user": sanitize_user_identifier(config.current_user),
+                    "mode": config.mode,
+                    "apply_ddl": config.apply_ddl,
+                    "_updated_at": str(datetime.now()),
+                }
+                if config.control_table:
+                    try:
+                        mark_table_failed(table, config, concise_error)
+                    except Exception as ct_err:
+                        logger.warning(
+                            "Could not update control table for %s: %s", table, ct_err
+                        )
+
+            finally:
+                # Tag the row with the job run so the app can show per-run notifications for
+                # failed / partial tables (jobs pass {{job.run_id}}; local runs get a UUID).
+                run_id = getattr(config, "run_id", None)
+                if log_dict and run_id:
+                    log_dict.setdefault("run_id", str(run_id))
+                try:
+                    logger.debug("Writing to log table...")
+                    write_to_log_table(
+                        log_dict,
+                        f"{config.catalog_name}.{config.schema_name}.table_processing_log",
+                    )
+                    logger.info(
+                        "[generate_and_persist_metadata] Log written for table %s.", table
+                    )
+                except Exception as log_err:
+                    concise_log_err = extract_concise_error(log_err)
+                    logger.error(
+                        "[generate_and_persist_metadata] Failed to write log for %s: %s",
+                        table,
+                        concise_log_err,
+                    )
+                logger.info("Finished processing table %s.", table)
+    finally:
+        # Upload whatever review-TSV rows are still local, including after a failure.
+        if getattr(config, "reviewable_output_format", "tsv") == "tsv":
+            flush_review_tsv(config)
 
     if partial_tables:
         logger.error(

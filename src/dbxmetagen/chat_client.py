@@ -131,6 +131,53 @@ def _append_json_instruction(
     return msgs
 
 
+# ChatDatabricks instances are reused across calls (one per endpoint/settings)
+# instead of being rebuilt for every column chunk. Entries expire so a long run
+# never holds a client past any credential lifetime. The key includes the
+# ChatDatabricks class object itself, so a patched class in tests gets its own
+# entries (the class reference also keeps id() reuse from aliasing entries).
+_LLM_CACHE_TTL_SECONDS = 30 * 60
+_LLM_CACHE: Dict[tuple, Dict[str, Any]] = {}
+
+_TOOL_ERROR_TERMS = ("tool", "function", "tool_choice", "response_format")
+_UNSUPPORTED_TERMS = ("not supported", "unsupported", "does not support", "bad_request", "400")
+
+
+def _get_chat_llm(endpoint, temperature, max_tokens, max_retries):
+    key = (ChatDatabricks, endpoint, temperature, max_tokens, max_retries)
+    now = time.monotonic()
+    entry = _LLM_CACHE.get(key)
+    if entry is None or now - entry["created"] > _LLM_CACHE_TTL_SECONDS:
+        llm = ChatDatabricks(
+            endpoint=endpoint, temperature=temperature,
+            max_tokens=max_tokens, max_retries=max_retries,
+        )
+        # json_only survives client refresh: endpoint capability doesn't change.
+        json_only = bool(entry and entry["json_only"])
+        entry = {"llm": llm, "created": now, "json_only": json_only}
+        _LLM_CACHE[key] = entry
+    return entry["llm"], entry
+
+
+def _is_tool_capability_error(exc) -> bool:
+    """True only for errors saying the endpoint can't do tool calling.
+
+    Rate limits, timeouts, 5xx and response-validation failures are transient or
+    per-response, so they must not pin the endpoint to JSON mode.
+    """
+    if exc is None or isinstance(exc, ValidationError):
+        return False
+    from dbxmetagen.error_handling import is_rate_limited
+    if is_rate_limited(exc):
+        return False
+    msg = str(exc).lower()
+    if "validation error" in msg or "timed out" in msg or "timeout" in msg:
+        return False
+    return any(t in msg for t in _TOOL_ERROR_TERMS) and any(
+        u in msg for u in _UNSUPPORTED_TERMS
+    )
+
+
 def invoke_structured(
     endpoint: str,
     messages: List[Dict[str, str]],
@@ -146,13 +193,17 @@ def invoke_structured(
     plain ``invoke`` with a JSON instruction appended, then parses and validates
     the response with ``response_model.model_validate``.
     """
-    llm = ChatDatabricks(
-        endpoint=endpoint, temperature=temperature,
-        max_tokens=max_tokens, max_retries=max_retries,
-    )
-    try:
-        return llm.with_structured_output(response_model).invoke(messages)
-    except Exception as exc:
+    llm, entry = _get_chat_llm(endpoint, temperature, max_tokens, max_retries)
+    exc = None
+    if not entry["json_only"]:
+        try:
+            return llm.with_structured_output(response_model).invoke(messages)
+        except Exception as e:  # noqa: BLE001 -- any failure falls back to JSON mode
+            exc = e
+        if _is_tool_capability_error(exc):
+            # Remember it: every later call to this endpoint would fail the same way
+            # and pay for a wasted round trip before the fallback.
+            entry["json_only"] = True
         logger.warning(
             "with_structured_output failed for %s (%s), falling back to JSON parsing",
             endpoint, exc,
@@ -160,52 +211,54 @@ def invoke_structured(
         print(
             f"[structured_output] with_structured_output failed for {endpoint} "
             f"({type(exc).__name__}), falling back to JSON parsing"
+            + (" (tool calling unsupported; JSON mode for this endpoint from now on)"
+               if entry["json_only"] else "")
         )
-        msgs = _append_json_instruction(messages, response_model)
-        raw = llm.invoke(msgs)
-        finish_reason = _extract_finish_reason(raw)
-        content = raw.content if hasattr(raw, "content") else str(raw)
-        if isinstance(content, list):
-            text = "\n".join(
-                part["text"] if isinstance(part, dict) and "text" in part else str(part)
-                for part in content
-            )
-        else:
-            text = str(content)
+    msgs = _append_json_instruction(messages, response_model)
+    raw = llm.invoke(msgs)
+    finish_reason = _extract_finish_reason(raw)
+    content = raw.content if hasattr(raw, "content") else str(raw)
+    if isinstance(content, list):
+        text = "\n".join(
+            part["text"] if isinstance(part, dict) and "text" in part else str(part)
+            for part in content
+        )
+    else:
+        text = str(content)
 
-        # Classify the failure by finish_reason BEFORE attempting the parse, so a
-        # retryable truncation/empty response isn't misreported as unparseable.
-        if finish_reason == "length":
-            # The model hit max_tokens mid-object -> the JSON is incomplete, not
-            # malformed. Signal the caller to sub-chunk or raise max_tokens.
-            logger.warning(
-                "structured output truncated for %s (finish_reason=length, "
-                "%d chars, max_tokens=%d)", endpoint, len(text), max_tokens,
-            )
-            raise StructuredTruncationError(
-                f"{response_model.__name__} response truncated at max_tokens={max_tokens} "
-                f"(finish_reason=length, {len(text)} chars). Retry with a smaller chunk "
-                f"or higher max_tokens."
-            )
-        if not text.strip() or text.strip() == "{}":
-            logger.warning(
-                "structured output empty for %s (finish_reason=%s)",
-                endpoint, finish_reason or "unknown",
-            )
-            raise StructuredEmptyResponseError(
-                f"{response_model.__name__} returned an empty response "
-                f"(finish_reason={finish_reason or 'unknown'})"
-            )
-        try:
-            return _extract_and_validate_json(text, response_model)
-        except ValueError:
-            print(
-                f"[structured_output] JSON fallback also failed for {endpoint} "
-                f"(response length: {len(text)} chars, max_tokens: {max_tokens}, "
-                f"finish_reason: {finish_reason or 'unknown'}). "
-                f"If response looks truncated, increase max_tokens."
-            )
-            raise
+    # Classify the failure by finish_reason BEFORE attempting the parse, so a
+    # retryable truncation/empty response isn't misreported as unparseable.
+    if finish_reason == "length":
+        # The model hit max_tokens mid-object -> the JSON is incomplete, not
+        # malformed. Signal the caller to sub-chunk or raise max_tokens.
+        logger.warning(
+            "structured output truncated for %s (finish_reason=length, "
+            "%d chars, max_tokens=%d)", endpoint, len(text), max_tokens,
+        )
+        raise StructuredTruncationError(
+            f"{response_model.__name__} response truncated at max_tokens={max_tokens} "
+            f"(finish_reason=length, {len(text)} chars). Retry with a smaller chunk "
+            f"or higher max_tokens."
+        )
+    if not text.strip() or text.strip() == "{}":
+        logger.warning(
+            "structured output empty for %s (finish_reason=%s)",
+            endpoint, finish_reason or "unknown",
+        )
+        raise StructuredEmptyResponseError(
+            f"{response_model.__name__} returned an empty response "
+            f"(finish_reason={finish_reason or 'unknown'})"
+        )
+    try:
+        return _extract_and_validate_json(text, response_model)
+    except ValueError:
+        print(
+            f"[structured_output] JSON fallback also failed for {endpoint} "
+            f"(response length: {len(text)} chars, max_tokens: {max_tokens}, "
+            f"finish_reason: {finish_reason or 'unknown'}). "
+            f"If response looks truncated, increase max_tokens."
+        )
+        raise
 
 
 class ChatClient(ABC):

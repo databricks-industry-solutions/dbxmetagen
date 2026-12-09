@@ -1271,7 +1271,7 @@ class TestPreLLMExclusionWiring:
             patch.object(pm, "read_table_with_type_conversion", return_value=mock_df),
             patch.object(pm, "_is_metric_view", return_value=False),
             patch.object(pm, "get_override_column_set", return_value={"col_b"}),
-            patch.object(pm, "chunk_df", return_value=[]) as mock_chunk,
+            patch.object(pm, "chunk_column_names", return_value=[]) as mock_chunk,
         ):
             from pyspark.sql import SparkSession
             mock_spark = MagicMock()
@@ -1299,7 +1299,7 @@ class TestPreLLMExclusionWiring:
             patch.object(pm, "read_table_with_type_conversion", return_value=mock_df),
             patch.object(pm, "_is_metric_view", return_value=False),
             patch.object(pm, "get_override_column_set", return_value={"col_a", "col_b"}),
-            patch.object(pm, "chunk_df") as mock_chunk,
+            patch.object(pm, "chunk_column_names") as mock_chunk,
         ):
             from pyspark.sql import SparkSession
             mock_spark = MagicMock()
@@ -1310,7 +1310,7 @@ class TestPreLLMExclusionWiring:
             mock_chunk.assert_not_called()
 
     def test_no_overrides_passes_all_columns(self):
-        """When no overrides exist, the full DataFrame goes to chunk_df."""
+        """When no overrides exist, every column goes to chunking."""
         pm = self._processing_mod
         mock_df = MagicMock()
         mock_df.columns = ["col_a", "col_b"]
@@ -1327,7 +1327,7 @@ class TestPreLLMExclusionWiring:
             patch.object(pm, "read_table_with_type_conversion", return_value=mock_df),
             patch.object(pm, "_is_metric_view", return_value=False),
             patch.object(pm, "get_override_column_set", return_value=set()),
-            patch.object(pm, "chunk_df", return_value=[]) as mock_chunk,
+            patch.object(pm, "chunk_column_names", return_value=[]) as mock_chunk,
         ):
             from pyspark.sql import SparkSession
             mock_spark = MagicMock()
@@ -1446,7 +1446,7 @@ class TestPreLLMExclusionWiring:
             patch.object(pm, "read_table_with_type_conversion", return_value=mock_df),
             patch.object(pm, "_is_metric_view", return_value=False),
             patch.object(pm, "get_override_column_set") as mock_get_cols,
-            patch.object(pm, "chunk_df", return_value=[]),
+            patch.object(pm, "chunk_column_names", return_value=[]),
         ):
             from pyspark.sql import SparkSession
             mock_spark = MagicMock()
@@ -1532,7 +1532,7 @@ class TestPreLLMExclusionWiring:
             patch.object(pm, "read_table_with_type_conversion", return_value=mock_df),
             patch.object(pm, "_is_metric_view", return_value=False),
             patch.object(pm, "get_override_column_set", return_value={"customer_id"}),
-            patch.object(pm, "chunk_df", return_value=[]),
+            patch.object(pm, "chunk_column_names", return_value=[]),
         ):
             from pyspark.sql import SparkSession
             mock_spark = MagicMock()
