@@ -745,12 +745,75 @@ def _resolve_column_content_pairs(response, full_table_name, source_columns):
     return pairs
 
 
+# Per-table column coverage from the most recent review_and_generate_metadata() call,
+# keyed by full table name. generate_and_persist_metadata() pops it to report dropped
+# columns in table_processing_log (the return signatures stay unchanged).
+_column_coverage_by_table: Dict[str, Dict[str, Any]] = {}
+
+# Cap on how many missing column names go into the log row (counts are always exact).
+_MAX_MISSING_COLUMNS_LOGGED = 100
+
+
+def _new_column_coverage() -> Dict[str, Any]:
+    """Empty accumulator for ``append_column_rows(..., coverage=...)``."""
+    return {"expected": 0, "written": 0, "refused_chunks": 0, "missing": []}
+
+
+def _record_column_coverage(coverage, source_columns, pairs) -> None:
+    """Add one chunk's outcome to *coverage*. ``pairs is None`` means the chunk was refused."""
+    source_columns = list(source_columns)
+    coverage["expected"] += len(source_columns)
+    if pairs is None:
+        coverage["refused_chunks"] += 1
+        coverage["missing"].extend(source_columns)
+        return
+    written = {str(name).strip().lower() for name, _ in pairs}
+    coverage["written"] += len(pairs)
+    coverage["missing"].extend(
+        c for c in source_columns if str(c).strip().lower() not in written
+    )
+
+
+def _apply_column_coverage(status: str, log_dict: Dict[str, Any], coverage) -> str:
+    """Add coverage fields to *log_dict* and return the (possibly downgraded) status.
+
+    A table where some columns got no metadata (malformed model output) used to log the
+    same status as a full success. Now it logs ``Partial success - ...`` plus
+    ``columns_expected`` / ``columns_missing`` / ``missing_columns`` so users can alert on it.
+    The job itself still succeeds: the rest of the table's metadata is good.
+    """
+    if not coverage or not coverage.get("expected"):
+        return status
+    missing = coverage["missing"]
+    log_dict["columns_expected"] = int(coverage["expected"])
+    log_dict["columns_missing"] = len(missing)
+    shown = missing[:_MAX_MISSING_COLUMNS_LOGGED]
+    names = ", ".join(str(c) for c in shown)
+    if len(missing) > len(shown):
+        names += f", ... (+{len(missing) - len(shown)} more)"
+    log_dict["missing_columns"] = names
+    if not missing:
+        return status
+    if coverage.get("refused_chunks"):
+        cause = f"malformed model output in {coverage['refused_chunks']} chunk(s)"
+    else:
+        cause = "model left them undescribed"
+    gap = (
+        f"Partial success - {len(missing)} of {coverage['expected']} columns got no "
+        f"metadata ({cause}); re-run the table to fill them"
+    )
+    if status.startswith("Partial success - "):
+        return f"{gap}; {status[len('Partial success - '):]}"
+    return gap
+
+
 def append_column_rows(
     config: MetadataConfig,
     rows: List[Row],
     full_table_name: str,
     response: Dict[str, Any],
     tokenized_full_table_name: str,
+    coverage: Optional[Dict[str, Any]] = None,
 ) -> List[Row]:
     """
     Appends column rows to the list of rows.
@@ -759,6 +822,9 @@ def append_column_rows(
         rows (List[Row]): The list of rows to append to.
         full_table_name (str): The full name of the table.
         response (Dict[str, Any]): The response dictionary containing column information.
+        coverage: Optional accumulator (see ``_new_column_coverage``). When given and the
+            response carries its chunk's real column names, records how many of them got
+            metadata, so a silently dropped chunk can be surfaced in table_processing_log.
 
     Returns:
         List[Row]: The updated list of rows with the new column rows appended.
@@ -789,6 +855,8 @@ def append_column_rows(
 
     source_columns = getattr(response, "_source_columns", None)
     pairs = _resolve_column_content_pairs(response, full_table_name, source_columns)
+    if coverage is not None and source_columns:
+        _record_column_coverage(coverage, source_columns, pairs)
     if pairs is None:
         # Unrecoverable mismatch (see _resolve_column_content_pairs): write nothing for this
         # chunk rather than misassign. Chunking makes this cost one chunk, not the whole table.
@@ -2770,6 +2838,7 @@ def review_and_generate_metadata(
 
     # Standard flow for comment and pi modes
     responses = get_generated_metadata(config, full_table_name)
+    coverage = _new_column_coverage()
     for response in responses:
         tokenized_full_table_name = replace_catalog_name(config, full_table_name)
         if config.mode == "comment":
@@ -2777,7 +2846,17 @@ def review_and_generate_metadata(
                 table_rows, full_table_name, response, tokenized_full_table_name
             )
         column_rows = append_column_rows(
-            config, column_rows, full_table_name, response, tokenized_full_table_name
+            config, column_rows, full_table_name, response, tokenized_full_table_name,
+            coverage=coverage,
+        )
+    _column_coverage_by_table[full_table_name] = coverage
+    if coverage["missing"]:
+        logger.error(
+            "%s: %d of %d column(s) got no metadata this run (%d chunk(s) refused for "
+            "malformed model output). Logged as 'Partial success' in table_processing_log; "
+            "re-run to fill.",
+            full_table_name, len(coverage["missing"]), coverage["expected"],
+            coverage["refused_chunks"],
         )
 
     # Inject synthetic rows for pre-LLM excluded override columns
@@ -3838,6 +3917,8 @@ def generate_and_persist_metadata(config: Any) -> None:
         prefetch_customer_overrides(spark, _ctx_cat, _ctx_sch)
 
     skipped_tables = []
+    partial_tables = []
+
     # Pin the review-file timestamp once per run (it was set lazily on first export).
     if not getattr(config, "log_timestamp", None):
         config.log_timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
@@ -3845,6 +3926,7 @@ def generate_and_persist_metadata(config: Any) -> None:
     try:
         for table in config.table_names:
             log_dict = {}
+            _column_coverage_by_table.pop(table, None)
             try:
                 logger.info(f"[generate_and_persist_metadata] Processing table {table}...")
 
@@ -3912,6 +3994,10 @@ def generate_and_persist_metadata(config: Any) -> None:
                         "apply_ddl": config.apply_ddl,
                         "_updated_at": str(datetime.now()),
                     }
+                    coverage = _column_coverage_by_table.pop(table, None)
+                    log_dict["status"] = _apply_column_coverage(status, log_dict, coverage)
+                    if log_dict.get("columns_missing"):
+                        partial_tables.append((table, log_dict["columns_missing"]))
 
                     # Mark table as completed in control table
                     if config.control_table:
@@ -3960,6 +4046,11 @@ def generate_and_persist_metadata(config: Any) -> None:
                         )
 
             finally:
+                # Tag the row with the job run so the app can show per-run notifications for
+                # failed / partial tables (jobs pass {{job.run_id}}; local runs get a UUID).
+                run_id = getattr(config, "run_id", None)
+                if log_dict and run_id:
+                    log_dict.setdefault("run_id", str(run_id))
                 try:
                     logger.debug("Writing to log table...")
                     write_to_log_table(
@@ -3981,6 +4072,14 @@ def generate_and_persist_metadata(config: Any) -> None:
         # Upload whatever review-TSV rows are still local, including after a failure.
         if getattr(config, "reviewable_output_format", "tsv") == "tsv":
             flush_review_tsv(config)
+
+    if partial_tables:
+        logger.error(
+            "[generate_and_persist_metadata] %d table(s) finished with columns missing "
+            "metadata (status 'Partial success' in table_processing_log): %s",
+            len(partial_tables),
+            ", ".join(f"{t} ({n} missing)" for t, n in partial_tables),
+        )
 
     # Log summary of skipped tables for concurrent task visibility
     if skipped_tables:

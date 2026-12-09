@@ -231,3 +231,130 @@ class TestSourceColumnsPrivateAttr:
         )
         r._source_columns = ["c1"]
         assert r._source_columns == ["c1"]
+
+
+# --------------------------------------------------------------------------- #
+# Column coverage: a refused/partial chunk must surface in table_processing_log
+# --------------------------------------------------------------------------- #
+class TestColumnCoverage:
+    def test_refused_chunk_recorded_as_missing(self, proc_mod, base_config_kwargs):
+        """The 25-names / 24-descriptions case: whole chunk dropped, counted, not silent."""
+        proc, _ = proc_mod
+        cfg = _cfg(base_config_kwargs)
+        cov = proc._new_column_coverage()
+        ok = _Resp(["a", "b"], ["da", "db"], source_columns=["a", "b"])
+        names = [f"c{i}" for i in range(25)]
+        bad = _Resp(names, [f"d{i}" for i in range(24)], source_columns=names)
+        rows = proc.append_column_rows(cfg, [], "cat.sch.t", ok, "cat.sch.t", coverage=cov)
+        rows = proc.append_column_rows(cfg, rows, "cat.sch.t", bad, "cat.sch.t", coverage=cov)
+        assert len(rows) == 2
+        assert cov["expected"] == 27
+        assert cov["written"] == 2
+        assert cov["refused_chunks"] == 1
+        assert cov["missing"] == names
+
+    def test_undescribed_columns_recorded(self, proc_mod, base_config_kwargs):
+        proc, _ = proc_mod
+        cfg = _cfg(base_config_kwargs)
+        cov = proc._new_column_coverage()
+        resp = _Resp(["A", "ghost"], ["da", "dg"], source_columns=["a", "b"])
+        proc.append_column_rows(cfg, [], "cat.sch.t", resp, "cat.sch.t", coverage=cov)
+        assert cov == {"expected": 2, "written": 1, "refused_chunks": 0, "missing": ["b"]}
+
+    def test_no_source_columns_leaves_coverage_untouched(self, proc_mod, base_config_kwargs):
+        proc, _ = proc_mod
+        cfg = _cfg(base_config_kwargs)
+        cov = proc._new_column_coverage()
+        resp = _Resp(["a"], ["da"])
+        proc.append_column_rows(cfg, [], "cat.sch.t", resp, "cat.sch.t", coverage=cov)
+        assert cov["expected"] == 0
+
+    def test_status_downgraded_and_fields_added(self, proc_mod):
+        proc, _ = proc_mod
+        cov = {"expected": 120, "written": 95, "refused_chunks": 1,
+               "missing": [f"c{i}" for i in range(25)]}
+        log = {}
+        status = proc._apply_column_coverage("Table processed (DDL not applied - review mode)", log, cov)
+        assert status.startswith("Partial success - 25 of 120 columns got no metadata")
+        assert "malformed model output in 1 chunk(s)" in status
+        assert log["columns_expected"] == 120
+        assert log["columns_missing"] == 25
+        assert log["missing_columns"].startswith("c0, c1")
+
+    def test_full_coverage_keeps_status_but_logs_counts(self, proc_mod):
+        proc, _ = proc_mod
+        cov = {"expected": 10, "written": 10, "refused_chunks": 0, "missing": []}
+        log = {}
+        assert proc._apply_column_coverage("Table processed", log, cov) == "Table processed"
+        assert log == {"columns_expected": 10, "columns_missing": 0, "missing_columns": ""}
+
+    def test_combines_with_existing_partial_status(self, proc_mod):
+        proc, _ = proc_mod
+        cov = {"expected": 4, "written": 3, "refused_chunks": 0, "missing": ["d"]}
+        status = proc._apply_column_coverage("Partial success - 2 DDL statements failed", {}, cov)
+        assert status.startswith("Partial success - 1 of 4 columns")
+        assert status.endswith("; 2 DDL statements failed")
+        assert status.count("Partial success") == 1
+
+    def test_no_coverage_is_noop(self, proc_mod):
+        proc, _ = proc_mod
+        log = {}
+        assert proc._apply_column_coverage("Table processed", log, None) == "Table processed"
+        assert log == {}
+
+    def test_missing_names_truncated(self, proc_mod, monkeypatch):
+        proc, _ = proc_mod
+        monkeypatch.setattr(proc, "_MAX_MISSING_COLUMNS_LOGGED", 3)
+        cov = {"expected": 5, "written": 0, "refused_chunks": 1,
+               "missing": ["a", "b", "c", "d", "e"]}
+        log = {}
+        proc._apply_column_coverage("Table processed", log, cov)
+        assert log["columns_missing"] == 5
+        assert log["missing_columns"] == "a, b, c, ... (+2 more)"
+
+
+class TestCoverageReachesProcessingLog:
+    """End to end through generate_and_persist_metadata: the log row carries the gap."""
+
+    def _run(self, proc, monkeypatch, coverage_by_table):
+        from types import SimpleNamespace
+
+        written = []
+
+        def fake_process(config, table):
+            if table in coverage_by_table:
+                proc._column_coverage_by_table[table] = coverage_by_table[table]
+            return {"comment_column_df": object(), "comment_table_df": object()}
+
+        monkeypatch.setattr(proc, "validate_optional_tables", lambda *a, **k: None)
+        monkeypatch.setattr(proc, "table_exists_uc", lambda *a, **k: True)
+        monkeypatch.setattr(proc, "process_and_add_ddl", fake_process)
+        monkeypatch.setattr(proc, "create_and_persist_ddl", lambda *a, **k: None)
+        monkeypatch.setattr(proc, "write_to_log_table", lambda d, name: written.append((d, name)))
+        cfg = SimpleNamespace(
+            table_names=list(coverage_by_table) + ["cat.sch.clean"],
+            federation_mode=True, use_customer_context=False, allow_manual_override=False,
+            control_table=None, mode="comment", apply_ddl=False, apply_tags=False,
+            current_user="someone@example.com", catalog_name="cat", schema_name="out",
+            acro_content={}, run_id="98765",
+        )
+        proc.generate_and_persist_metadata(cfg)
+        return {d["full_table_name"]: d for d, _ in written}, {n for _, n in written}
+
+    def test_partial_table_logged_as_partial(self, proc_mod, monkeypatch):
+        proc, _ = proc_mod
+        cov = {"expected": 50, "written": 25, "refused_chunks": 1,
+               "missing": [f"c{i}" for i in range(25)]}
+        logs, names = self._run(proc, monkeypatch, {"cat.sch.wide": cov})
+        assert names == {"cat.out.table_processing_log"}
+        wide = logs["cat.sch.wide"]
+        assert wide["status"].startswith("Partial success - 25 of 50 columns")
+        assert wide["columns_missing"] == 25
+        assert wide["columns_expected"] == 50
+        assert wide["run_id"] == "98765"
+        # A table without coverage info (e.g. mocked) keeps the normal status, no fields.
+        clean = logs["cat.sch.clean"]
+        assert clean["status"] == "Table processed (DDL not applied - review mode)"
+        assert "columns_missing" not in clean
+        # Popped, so a later run cannot inherit a stale gap.
+        assert "cat.sch.wide" not in proc._column_coverage_by_table

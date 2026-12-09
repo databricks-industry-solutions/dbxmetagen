@@ -896,6 +896,37 @@ run continues. See [Foundation Model API limits](https://docs.databricks.com/aws
 **Fix:** Ask your account team to raise the rate limits for the endpoint you're using. 
 Until then, run fewer jobs against the same endpoint at once and/or narrow the table scope.
 
+### Some columns have no comment or classification after a successful run
+
+Now and then the model returns malformed structured output for a chunk of columns, for example 25
+column names with only 24 descriptions. dbxmetagen won't guess which description goes with which
+column, so it writes nothing for that chunk and keeps the rest of the table. The job still
+succeeds, and the gap is recorded in `table_processing_log`:
+
+- `status` starts with `Partial success - N of M columns got no metadata ...`
+- `columns_expected`, `columns_missing`, and `missing_columns` give the counts and the column names
+  (the name list is capped at 100).
+
+Find affected tables from the latest run:
+
+```sql
+SELECT full_table_name, mode, columns_missing, columns_expected, missing_columns, _updated_at
+FROM <catalog>.<schema>.table_processing_log
+WHERE columns_missing > 0
+  AND _updated_at >= date_sub(current_date(), 1)
+ORDER BY _updated_at DESC;
+```
+
+Each row also carries the job's `run_id`. When the app tracks a generation run that finishes with
+failed or partial tables, it shows a notification listing them (including runs that finished in the
+last 24 hours while the app was closed). Failed tables (`status` starting with `Processing failed`)
+are reported the same way.
+
+**Fix:** re-run those tables. Failures like this are random, so a second run usually fills them.
+Smaller `columns_per_call` values make them less likely. To get notified outside the app, save the
+query above as a [Databricks SQL alert](https://docs.databricks.com/aws/en/sql/user/alerts/) that
+fires when it returns rows. Nothing is set up for you by default.
+
 ### Known Limitations
 
 - **`sample_size=0` degrades PI and domain quality.** With no row sampling, PI detection and domain
