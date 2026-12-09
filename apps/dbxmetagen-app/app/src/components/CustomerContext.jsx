@@ -849,14 +849,14 @@ function AcronymsManager() {
             </select>
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Scope <span className="text-slate-400">(blank = this app's {upScopeType})</span></label>
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Scope <span className="text-slate-400">(required: the source {upScopeType})</span></label>
             <input value={upScope} onChange={e => setUpScope(e.target.value)} placeholder={upScopeType === 'schema' ? 'catalog.schema' : 'catalog'}
               className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-dbx-navy-400 bg-white dark:bg-dbx-navy-600 text-sm" />
           </div>
         </div>
         <div className="flex items-center justify-between">
           <span className="text-xs text-slate-400 truncate max-w-xs">{src === 'volume' ? (vol || 'No file selected') : (file ? file.name : 'No file selected')}</span>
-          <button onClick={upload} disabled={(src === 'volume' ? !vol : !file) || uploading} className="btn-primary btn-sm disabled:opacity-50">{uploading ? 'Uploading…' : 'Upload'}</button>
+          <button onClick={upload} disabled={(src === 'volume' ? !vol : !file) || !upScope.trim() || uploading} className="btn-primary btn-sm disabled:opacity-50">{uploading ? 'Uploading…' : 'Upload'}</button>
         </div>
         {upResult && <div className="text-xs px-3 py-2 rounded-md bg-slate-50 dark:bg-dbx-navy-600 text-slate-600 dark:text-slate-300">
           Uploaded {upResult.uploaded} acronym(s) to {upResult.scope_type}:{upResult.scope}.
@@ -1036,12 +1036,12 @@ function OverridesManager() {
         <div className="grid grid-cols-3 gap-3">
           <div>
             <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Catalog</label>
-            <input value={upCatalog} onChange={e => setUpCatalog(e.target.value)} placeholder={cfg.catalog_name || 'catalog'}
+            <input value={upCatalog} onChange={e => setUpCatalog(e.target.value)} placeholder="source catalog (required)"
               className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-dbx-navy-400 bg-white dark:bg-dbx-navy-600 text-sm" />
           </div>
           <div>
             <label className="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Schema</label>
-            <input value={upSchema} onChange={e => setUpSchema(e.target.value)} placeholder={cfg.schema_name || 'schema'}
+            <input value={upSchema} onChange={e => setUpSchema(e.target.value)} placeholder="source schema (required)"
               className="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-dbx-navy-400 bg-white dark:bg-dbx-navy-600 text-sm" />
           </div>
           <div>
@@ -1052,7 +1052,7 @@ function OverridesManager() {
         </div>
         <div className="flex items-center justify-between">
           <span className="text-xs text-slate-400 truncate max-w-xs">{src === 'volume' ? (vol || 'No file selected') : (file ? file.name : 'No file selected')}</span>
-          <button onClick={upload} disabled={(src === 'volume' ? !vol : !file) || uploading} className="btn-primary btn-sm disabled:opacity-50">{uploading ? 'Uploading…' : 'Upload'}</button>
+          <button onClick={upload} disabled={(src === 'volume' ? !vol : !file) || !upCatalog.trim() || !upSchema.trim() || uploading} className="btn-primary btn-sm disabled:opacity-50">{uploading ? 'Uploading…' : 'Upload'}</button>
         </div>
         {upResult && <div className="text-xs px-3 py-2 rounded-md bg-slate-50 dark:bg-dbx-navy-600 text-slate-600 dark:text-slate-300">
           Uploaded {upResult.uploaded} description(s) to {upResult.catalog_name}.{upResult.schema_name}.

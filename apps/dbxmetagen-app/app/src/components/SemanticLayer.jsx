@@ -1,3 +1,4 @@
+import { apiFetch } from '../deployment'
 import React, { useState, useEffect, useRef } from 'react'
 import { ErrorBanner } from '../App'
 import { cachedFetch, cachedFetchObj, invalidateCache, TTL } from '../apiCache'
@@ -751,7 +752,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     if (!taskId) return
     pollRef.current = setInterval(async () => {
       try {
-        const res = await fetch(`/api/semantic-layer/generate/${taskId}`)
+        const res = await apiFetch(`/api/semantic-layer/generate/${taskId}`)
         const data = await res.json()
         setTaskStatus(data)
         if (data.status === 'done' || data.status === 'error') {
@@ -773,7 +774,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     saveTimerRef.current = setTimeout(() => {
       const tablesSnapshot = [...selectedTables]
       const pid = selectedProjectId
-      fetch(`/api/semantic-layer/projects/${pid}/tables`, {
+      apiFetch(`/api/semantic-layer/projects/${pid}/tables`, {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ selected_tables: tablesSnapshot }),
       }).then(r => {
@@ -796,7 +797,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
   }, [selectedTables, selectedProjectId])
 
   const loadProjects = () => {
-    fetch('/api/semantic-layer/projects').then(r => r.json()).then(data => {
+    apiFetch('/api/semantic-layer/projects').then(r => r.json()).then(data => {
       if (Array.isArray(data)) setProjects(data)
     }).catch(() => {})
   }
@@ -847,7 +848,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     if (!newProjectName.trim()) return
     setLoading(true); setError(null)
     try {
-      const res = await fetch('/api/semantic-layer/projects', {
+      const res = await apiFetch('/api/semantic-layer/projects', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ project_name: newProjectName.trim() }),
       })
@@ -865,7 +866,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     if (!confirm('Delete this project?')) return
     setLoading(true); setError(null)
     try {
-      await fetch(`/api/semantic-layer/projects/${pid}`, { method: 'DELETE' })
+      await apiFetch(`/api/semantic-layer/projects/${pid}`, { method: 'DELETE' })
       if (selectedProjectId === pid) setSelectedProjectId('')
       loadProjects()
       refreshDefinitions()
@@ -892,7 +893,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     if (!profileName.trim() || !lines.length) return
     setLoading(true); setError(null)
     try {
-      const res = await fetch('/api/semantic-layer/profiles', {
+      const res = await apiFetch('/api/semantic-layer/profiles', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ profile_name: profileName, questions: lines, table_patterns: selectedTables, business_context: businessContext || undefined }),
       })
@@ -909,7 +910,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     if (!confirm('Delete this profile?')) return
     setLoading(true); setError(null)
     try {
-      await fetch(`/api/semantic-layer/profiles/${activeProfileId}`, { method: 'DELETE' })
+      await apiFetch(`/api/semantic-layer/profiles/${activeProfileId}`, { method: 'DELETE' })
       setActiveProfileId('')
       setProfileName('')
       setQuestionsText('')
@@ -938,7 +939,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     clearTimeout(saveTimerRef.current)
     setTableSaveStatus('saving')
     try {
-      const res = await fetch(`/api/semantic-layer/projects/${selectedProjectId}/tables`, {
+      const res = await apiFetch(`/api/semantic-layer/projects/${selectedProjectId}/tables`, {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ selected_tables: selectedTables }),
       })
@@ -988,7 +989,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     setBizCtxLoading(true); setError(null)
     try {
       const fqTables = selectedTables.map(t => t.includes('.') ? t : `${selectedCatalog}.${selectedSchema}.${t}`)
-      const res = await fetch('/api/semantic-layer/suggest-business-context', {
+      const res = await apiFetch('/api/semantic-layer/suggest-business-context', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ table_identifiers: fqTables, use_kb: bizCtxUseKb }),
       })
@@ -1011,7 +1012,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     if (genieSpaces !== null || genieSpacesLoading) return
     setGenieSpacesLoading(true)
     try {
-      const res = await fetch('/api/genie/available-spaces')
+      const res = await apiFetch('/api/genie/available-spaces')
       if (!res.ok) { const d = await res.json().catch(() => ({})); setError(d.detail || 'Could not list Genie spaces'); setGenieSpaces([]); return }
       const data = await res.json()
       setGenieSpaces(data.spaces || [])
@@ -1028,7 +1029,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     if (!genieSelectedSpaces.length) { setError('Select at least one Genie space'); return }
     setGeniePullLoading(true); setGeniePullStatus(null); setError(null)
     try {
-      const res = await fetch('/api/semantic-layer/pull-genie-sql', {
+      const res = await apiFetch('/api/semantic-layer/pull-genie-sql', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ space_ids: genieSelectedSpaces }),
       })
@@ -1054,7 +1055,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     try {
       const fqTables = selectedTables.map(t => t.includes('.') ? t : `${selectedCatalog}.${selectedSchema}.${t}`)
       const existing = questionsText.split('\n').filter(l => l.trim())
-      const res = await fetch('/api/genie/generate-questions', {
+      const res = await apiFetch('/api/genie/generate-questions', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ table_identifiers: fqTables, count: 6, purpose: 'metric_views', business_context: businessContext || undefined, existing_questions: existing }),
         signal: controller.signal,
@@ -1120,7 +1121,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     if (!kpiRevalidatedRef.current) {
       kpiRevalidatedRef.current = true
       try {
-        const res = await fetch(`/api/kpis/revalidate${activeProfileId ? `?profile_id=${encodeURIComponent(activeProfileId)}` : ''}`, { method: 'POST' })
+        const res = await apiFetch(`/api/kpis/revalidate${activeProfileId ? `?profile_id=${encodeURIComponent(activeProfileId)}` : ''}`, { method: 'POST' })
         const d = await res.json().catch(() => ({}))
         if (d.healed > 0) invalidateCache('/api/kpis')  // stale statuses changed
       } catch { /* non-blocking */ }
@@ -1135,8 +1136,8 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
       const picked = Array.isArray(kpiDraft.target_tables) ? kpiDraft.target_tables.filter(Boolean) : []
       const body = { ...kpiDraft, target_tables: picked.length ? picked : selectedTables, profile_id: activeProfileId || undefined, override_duplicate: overrideDuplicate }
       const res = kpiEditId
-        ? await fetch(`/api/kpis/${kpiEditId}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-        : await fetch('/api/kpis', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+        ? await apiFetch(`/api/kpis/${kpiEditId}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+        : await apiFetch('/api/kpis', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
       // 409 = likely-duplicate warning (create path only). Confirm, then re-save with override.
       if (res.status === 409 && !kpiEditId) {
         const d = await res.json().catch(() => ({}))
@@ -1152,7 +1153,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
   const deleteKpi = async (id) => {
     if (!confirm('Delete this KPI?')) return
     try {
-      const res = await fetch(`/api/kpis/${id}`, { method: 'DELETE' })
+      const res = await apiFetch(`/api/kpis/${id}`, { method: 'DELETE' })
       if (!res.ok) { const d = await res.json().catch(() => ({})); setError(d.detail || 'Delete KPI failed'); return }
       loadKpis()
     } catch (e) { setError(e.message || 'Delete KPI failed') }
@@ -1160,7 +1161,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
   const deleteAllKpis = async () => {
     if (!confirm(`Delete all ${kpis.length} KPIs? This cannot be undone.`)) return
     try {
-      const res = await fetch('/api/kpis', { method: 'DELETE' })
+      const res = await apiFetch('/api/kpis', { method: 'DELETE' })
       if (!res.ok) { const d = await res.json().catch(() => ({})); setError(d.detail || 'Delete all KPIs failed'); return }
       loadKpis()
     } catch (e) { setError(e.message || 'Delete all KPIs failed') }
@@ -1169,7 +1170,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     const n = kpis.filter(k => (k.validation_status || '').toLowerCase() === 'invalid').length
     if (!n || !confirm(`Delete all ${n} invalid KPI(s)? This cannot be undone.`)) return
     try {
-      const res = await fetch('/api/kpis?status=invalid', { method: 'DELETE' })
+      const res = await apiFetch('/api/kpis?status=invalid', { method: 'DELETE' })
       if (!res.ok) { const d = await res.json().catch(() => ({})); setError(d.detail || 'Delete invalid KPIs failed'); return }
       invalidateCache('/api/kpis')
       loadKpis()
@@ -1184,7 +1185,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
       const fqTables = selectedTables.map(t => t.includes('.') ? t : `${selectedCatalog}.${selectedSchema}.${t}`)
       const qLines = questionsText.split('\n').filter(l => l.trim())
       const existingNames = kpis.map(k => k.name)
-      const res = await fetch('/api/kpis/suggest', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      const res = await apiFetch('/api/kpis/suggest', { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ table_identifiers: fqTables, business_context: businessContext || undefined, questions: qLines.length ? qLines : undefined, profile_id: activeProfileId || undefined, existing_kpi_names: existingNames }),
         signal: controller.signal })
       clearTimeout(timeout)
@@ -1200,7 +1201,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
       for (const k of (j.kpis || [])) {
         // Preserve the backend-resolved single target_tables (suggest_kpis binds each
         // KPI to the one table its formula belongs to). Do NOT broaden to all tables.
-        const r = await fetch('/api/kpis', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        const r = await apiFetch('/api/kpis', { method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ ...k, source: 'suggested', profile_id: activeProfileId || undefined }) })
         // 409 = the backend flagged this suggestion as a near-duplicate of an existing
         // KPI. In bulk we skip it (rather than pop a dialog per KPI) and report the count.
@@ -1243,7 +1244,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
         materialization_schedule: materializationSchedule,
       }
       if (selectedProjectId) body.project_id = selectedProjectId
-      const res = await fetch('/api/semantic-layer/generate', {
+      const res = await apiFetch('/api/semantic-layer/generate', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       })
@@ -1270,7 +1271,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     setActionLoading(prev => ({ ...prev, [defId]: 'retry' }))
     setError(null)
     try {
-      const res = await fetch(`/api/semantic-layer/definitions/${defId}/retry`, { method: 'POST' })
+      const res = await apiFetch(`/api/semantic-layer/definitions/${defId}/retry`, { method: 'POST' })
       const data = await res.json()
       if (!res.ok) setError(data.detail || 'Retry failed')
       invalidateCache('/api/semantic-layer/definitions')
@@ -1286,7 +1287,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     setError(null)
     try {
       const analysisIssues = mvAnalysis[defId] || null
-      const res = await fetch(`/api/semantic-layer/definitions/${defId}/improve`, {
+      const res = await apiFetch(`/api/semantic-layer/definitions/${defId}/improve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ analysis_issues: analysisIssues, focus }),
@@ -1306,7 +1307,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     setActionLoading(prev => ({ ...prev, [defId]: focus }))
     setError(null)
     try {
-      const res = await fetch(`/api/semantic-layer/definitions/${defId}/add-items`, {
+      const res = await apiFetch(`/api/semantic-layer/definitions/${defId}/add-items`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ kind }),
@@ -1328,7 +1329,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
 
   const fetchMvHealth = async (defId) => {
     try {
-      const res = await fetch(`/api/semantic-layer/definitions/${defId}/health-check`, { method: 'POST' })
+      const res = await apiFetch(`/api/semantic-layer/definitions/${defId}/health-check`, { method: 'POST' })
       if (res.ok) {
         const data = await res.json()
         setMvHealth(prev => ({ ...prev, [defId]: data }))
@@ -1342,7 +1343,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     setMvAppliedFields(prev => ({ ...prev, [defId]: new Set() }))
     setMvAnalysisExpanded(defId)
     try {
-      const res = await fetch(`/api/semantic-layer/definitions/${defId}/analyze`, { method: 'POST' })
+      const res = await apiFetch(`/api/semantic-layer/definitions/${defId}/analyze`, { method: 'POST' })
       if (res.ok) {
         const data = await res.json()
         setMvHealth(prev => ({ ...prev, [defId]: data.health }))
@@ -1370,7 +1371,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     setMvTestResults(prev => ({ ...prev, [defId]: { status: 'running', done: 0, total: 0, results: [] } }))
     setMvTestExpanded(defId)
     try {
-      const res = await fetch(`/api/semantic-layer/definitions/${defId}/test-queries`, {
+      const res = await apiFetch(`/api/semantic-layer/definitions/${defId}/test-queries`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ allow_federated_full: allowFederatedFull }),
       })
@@ -1401,7 +1402,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
           return
         }
         try {
-          const pr = await fetch(`/api/semantic-layer/definitions/${defId}/test-queries/${data.task_id}`)
+          const pr = await apiFetch(`/api/semantic-layer/definitions/${defId}/test-queries/${data.task_id}`)
           if (!pr.ok) return  // transient; keep polling until the hard stop
           const pd = await pr.json()
           setMvTestResults(prev => ({ ...prev, [defId]: pd }))
@@ -1430,7 +1431,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
       let currentId = defId
       for (const iss of fixable) {
         try {
-          const res = await fetch(`/api/semantic-layer/definitions/${currentId}/field`, {
+          const res = await apiFetch(`/api/semantic-layer/definitions/${currentId}/field`, {
             method: 'PUT', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ path: iss.field, value: iss.fix_value }),
           })
@@ -1453,7 +1454,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
       return
     }
     try {
-      const res = await fetch(`/api/semantic-layer/definitions/${defId}/field`, {
+      const res = await apiFetch(`/api/semantic-layer/definitions/${defId}/field`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ path: pathOrAll, value }),
       })
@@ -1486,7 +1487,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     setError(null)
     setCreateError(prev => ({ ...prev, [defId]: null }))
     try {
-      const res = await fetch(`/api/semantic-layer/definitions/${defId}/create`, {
+      const res = await apiFetch(`/api/semantic-layer/definitions/${defId}/create`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(buildCreateBody(d, tCat, tSch)),
       })
@@ -1516,7 +1517,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     setError(null)
     for (const d of validated) setActionLoading(prev => ({ ...prev, [d.definition_id]: 'create' }))
     const results = await Promise.allSettled(validated.map(async (d) => {
-      const res = await fetch(`/api/semantic-layer/definitions/${d.definition_id}/create`, {
+      const res = await apiFetch(`/api/semantic-layer/definitions/${d.definition_id}/create`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(buildCreateBody(d, getEffectiveTarget(d).split('.')[0], getEffectiveTarget(d).split('.')[1])),
       })
@@ -1548,12 +1549,12 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
         const dt = getEffectiveTarget(d)
         const [dCat, dSch] = dt.includes('.') ? dt.split('.') : ['', '']
         if (dCat && dSch) {
-          await fetch(`/api/semantic-layer/definitions/${d.definition_id}/drop`, {
+          await apiFetch(`/api/semantic-layer/definitions/${d.definition_id}/drop`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ target_catalog: dCat, target_schema: dSch }),
           })
         }
-        await fetch(`/api/semantic-layer/definitions/${d.definition_id}`, { method: 'DELETE' })
+        await apiFetch(`/api/semantic-layer/definitions/${d.definition_id}`, { method: 'DELETE' })
       } catch (e) { setError(e.message) }
     }
     invalidateCache('/api/semantic-layer/definitions')
@@ -1564,10 +1565,10 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
   const syncToVectorStore = async () => {
     setVectorSyncing(true)
     try {
-      const res = await fetch('/api/vector/sync-metric-views', { method: 'POST' })
+      const res = await apiFetch('/api/vector/sync-metric-views', { method: 'POST' })
       const { task_id } = await res.json()
       const poll = async () => {
-        const r = await fetch(`/api/vector/sync-metric-views/${task_id}`)
+        const r = await apiFetch(`/api/vector/sync-metric-views/${task_id}`)
         const data = await r.json()
         if (data.status === 'running') { setTimeout(poll, 2000); return }
         setVectorSyncing(false)
@@ -1587,10 +1588,10 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
   const syncToSemanticGraph = async () => {
     setSgSyncing(true)
     try {
-      const res = await fetch('/api/semantic-graph/sync', { method: 'POST' })
+      const res = await apiFetch('/api/semantic-graph/sync', { method: 'POST' })
       const { task_id } = await res.json()
       const poll = async () => {
-        const r = await fetch(`/api/semantic-graph/sync/${task_id}`)
+        const r = await apiFetch(`/api/semantic-graph/sync/${task_id}`)
         const data = await r.json()
         if (data.status === 'running') { setTimeout(poll, 2000); return }
         setSgSyncing(false)
@@ -1613,7 +1614,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
       const url = selectedProjectId
         ? `/api/semantic-layer/duplicates?project_id=${selectedProjectId}`
         : '/api/semantic-layer/duplicates'
-      const res = await fetch(url)
+      const res = await apiFetch(url)
       const data = await res.json()
       const groups = data.duplicate_groups || []
       if (groups.length === 0) {
@@ -1646,7 +1647,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     })
     if (supersede.length === 0) { setDupGroups(null); return }
     try {
-      await fetch('/api/semantic-layer/resolve-duplicates', {
+      await apiFetch('/api/semantic-layer/resolve-duplicates', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ keep_ids: keepIds, supersede_ids: supersede })
@@ -1665,7 +1666,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     setBulkDeleting('non-applied')
     setError(null)
     for (const d of targets) {
-      try { await fetch(`/api/semantic-layer/definitions/${d.definition_id}`, { method: 'DELETE' }) }
+      try { await apiFetch(`/api/semantic-layer/definitions/${d.definition_id}`, { method: 'DELETE' }) }
       catch (e) { setError(e.message) }
     }
     invalidateCache('/api/semantic-layer/definitions')
@@ -1678,7 +1679,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     if (!err) return
     setSuggestLoading(true)
     try {
-      const res = await fetch(`/api/semantic-layer/definitions/${defId}/suggest-fix`, {
+      const res = await apiFetch(`/api/semantic-layer/definitions/${defId}/suggest-fix`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ error_message: err }),
       })
@@ -1696,7 +1697,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
 
   const openEdit = (defId) => {
     setEditDefId(defId)
-    fetch(`/api/semantic-layer/definitions/${defId}/json`)
+    apiFetch(`/api/semantic-layer/definitions/${defId}/json`)
       .then(r => r.json())
       .then(data => setEditJson(_prettyJson(data.json_definition)))
       .catch(() => setEditJson('{}'))
@@ -1706,7 +1707,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     if (!editDefId || !editJson.trim()) return
     setSuggestLoading(true)
     try {
-      const res = await fetch(`/api/semantic-layer/definitions/${editDefId}`, {
+      const res = await apiFetch(`/api/semantic-layer/definitions/${editDefId}`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ json_definition: editJson }),
       })
@@ -1736,7 +1737,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
           url += `?drop_view=true&catalog=${encodeURIComponent(dCat)}&schema=${encodeURIComponent(dSch)}`
         }
       }
-      const res = await fetch(url, { method: 'DELETE' })
+      const res = await apiFetch(url, { method: 'DELETE' })
       if (!res.ok) { const data = await res.json(); setError(data.detail || 'Delete failed') }
       invalidateCache('/api/semantic-layer/definitions')
       refreshDefinitions()
@@ -1756,7 +1757,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     setActionLoading(prev => ({ ...prev, [defId]: 'drop' }))
     setError(null)
     try {
-      const res = await fetch(`/api/semantic-layer/definitions/${defId}/drop`, {
+      const res = await apiFetch(`/api/semantic-layer/definitions/${defId}/drop`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ target_catalog: dropCat, target_schema: dropSch }),
       })
@@ -1777,7 +1778,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
     setActionLoading(prev => ({ ...prev, [defId]: 'transfer' }))
     setError(null)
     try {
-      const res = await fetch(`/api/semantic-layer/definitions/${defId}/transfer-ownership`, {
+      const res = await apiFetch(`/api/semantic-layer/definitions/${defId}/transfer-ownership`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ target_catalog: tCat, target_schema: tSch }),
       })
@@ -1815,7 +1816,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
       <div className="flex items-center justify-between">
         <PageHeader title="Metric Views" subtitle="Build governed business metrics as Unity Catalog views" />
         <button onClick={async () => {
-          const res = await fetch(`/api/semantic-layer/export-sql${globalTargetOverride ? `?catalog=${encodeURIComponent(globalTargetOverride.split('.')[0])}&schema=${encodeURIComponent(globalTargetOverride.split('.')[1])}` : ''}`)
+          const res = await apiFetch(`/api/semantic-layer/export-sql${globalTargetOverride ? `?catalog=${encodeURIComponent(globalTargetOverride.split('.')[0])}&schema=${encodeURIComponent(globalTargetOverride.split('.')[1])}` : ''}`)
           if (!res.ok) { setError((await res.json()).detail || 'Export failed'); return }
           const blob = await res.blob()
           const url = URL.createObjectURL(blob)
@@ -3099,7 +3100,7 @@ export default function SemanticLayer({ onNavigate, pipelineStats, onRefreshPipe
                         <MvStructuredEditor defn={structuredDraft} setDefn={setStructuredDraft}
                           onSave={async () => {
                             try {
-                              const res = await fetch(`/api/semantic-layer/definitions/${d.definition_id}`, {
+                              const res = await apiFetch(`/api/semantic-layer/definitions/${d.definition_id}`, {
                                 method: 'PUT', headers: { 'Content-Type': 'application/json' },
                                 body: JSON.stringify({ json_definition: JSON.stringify(structuredDraft) }),
                               })

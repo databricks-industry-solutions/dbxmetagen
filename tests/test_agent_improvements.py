@@ -199,10 +199,10 @@ class TestToolResultAndCache:
         assert result is None
 
     def test_vs_cache_ttl_expiry(self):
-        from agent.common import vs_cache_put, vs_cache_get, _vs_cache, VS_CACHE_TTL
+        from agent.common import vs_cache_put, vs_cache_get, _vs_cache, VS_CACHE_TTL, _scoped_session
         _vs_cache.clear()
         vs_cache_put("session_old", "old query", "old data")
-        _vs_cache["session_old"]["timestamp"] = time.time() - VS_CACHE_TTL.total_seconds() - 1
+        _vs_cache[_scoped_session("session_old")]["timestamp"] = time.time() - VS_CACHE_TTL.total_seconds() - 1
         result = vs_cache_get("session_old", intent_type="refinement")
         assert result is None
 

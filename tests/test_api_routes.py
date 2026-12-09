@@ -551,7 +551,7 @@ class TestInjectFkJoinsComposite:
                 return [{"col_name": "relationship_kind"}]
             return [fk_row]
         monkeypatch.setattr(api_server, "execute_sql", fake_execute_sql)
-        api_server._fk_relationship_cols_ensured = True
+        api_server._fk_relationship_cols_ensured.add(api_server.current_output())
         plan = [{"source": source, "question_indices": [0]}]
         out, _ = api_server._inject_fk_joins(plan, [source, "c.s.other"], "c", "s")
         return out[0].get("joins", [])
@@ -591,9 +591,9 @@ class TestInjectFkJoinsComposite:
         monkeypatch.setattr(api_server, "execute_sql", boom)
         assert api_server._ensure_column("c.s.missing", "x", "STRING") is False
 
-        api_server._fk_relationship_cols_ensured = False
+        api_server._fk_relationship_cols_ensured.clear()
         api_server._ensure_fk_relationship_columns()
-        assert api_server._fk_relationship_cols_ensured is False
+        assert api_server.current_output() not in api_server._fk_relationship_cols_ensured
 
     def test_ensure_columns_latches_when_present(self, monkeypatch):
         # Columns already present => _ensure_column True => guard latches True.
@@ -601,9 +601,9 @@ class TestInjectFkJoinsComposite:
             return [{"col_name": "relationship_kind"}, {"col_name": "is_composite"},
                     {"col_name": "join_condition"}]
         monkeypatch.setattr(api_server, "execute_sql", desc)
-        api_server._fk_relationship_cols_ensured = False
+        api_server._fk_relationship_cols_ensured.clear()
         api_server._ensure_fk_relationship_columns()
-        assert api_server._fk_relationship_cols_ensured is True
+        assert api_server.current_output() in api_server._fk_relationship_cols_ensured
 
 
 # ---------------------------------------------------------------------------

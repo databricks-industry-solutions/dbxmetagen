@@ -27,6 +27,9 @@ from databricks.sdk.service.sql import StatementParameterListItem
 from db import pg_execute, get_engine, pg_configured
 from kpi_logic import find_similar_kpi, reduce_kpi_validation, resolve_kpi_target
 from dbxmetagen.ddl_bundle_utils import rewrite_ddl_catalog_schema as _rewrite_ddl_catalog_schema, dq_grade as _dq_grade
+from dbxmetagen.ontology_resolve import is_ontology_disabled, is_reserved_bundle_name
+import exec_context as _xc
+from exec_context import current_output, ExecutionContext, MissingDeploymentContext
 # FK-vs-join-key constants: dependency-free, shared with the Spark library so the
 # discriminator value / SQL predicate cannot drift between the two DDL gates.
 from dbxmetagen.fk_constants import (
@@ -194,13 +197,10 @@ def _is_obo_active() -> bool:
 
 
 def _spawn_with_obo(target, args=(), kwargs=None):
-    """Spawn a daemon thread that inherits the current request's OBO token."""
-    token = _obo_token_var.get(None)
-    def _wrapper(*a, **kw):
-        if token:
-            _obo_token_var.set(token)
-        target(*a, **kw)
-    t = threading.Thread(target=_wrapper, args=args, kwargs=kwargs or {}, daemon=True)
+    """Spawn a daemon thread that inherits the current request's context: the OBO token AND
+    the active Deployment (threads don't inherit ContextVars on their own)."""
+    import exec_context as _xcx
+    t = threading.Thread(target=_xcx.bind(target), args=args, kwargs=kwargs or {}, daemon=True)
     t.start()
     return t
 
@@ -539,7 +539,23 @@ _CONFIG_ERRORS: list[str] = _compute_config_errors(CATALOG, os.environ.get("WARE
 
 
 def fq(table: str) -> str:
-    return f"`{CATALOG}`.`{SCHEMA}`.`{table}`"
+    """Backticked FQN. Shared-config / control-plane tables (exec_context.HOME_TABLES) always
+    resolve to home; everything else to the active Deployment's output schema."""
+    if table in _xc.HOME_TABLES:
+        cat, sch = CATALOG, SCHEMA
+    else:
+        cat, sch = current_output()
+    return f"`{cat}`.`{sch}`.`{table}`"
+
+
+def out_catalog() -> str:
+    """Active output catalog (use instead of the CATALOG global for output data)."""
+    return current_output()[0]
+
+
+def out_schema() -> str:
+    """Active output schema (use instead of the SCHEMA global for output data)."""
+    return current_output()[1]
 
 
 # Safe for use in LIKE/WHERE: alphanumeric, underscore, dot, hyphen, space, %
@@ -571,7 +587,7 @@ def _ensure_column(table_fqn: str, col_name: str, col_type: str = "STRING") -> b
 _FK_JOIN_KEY = _FK_JOIN_KEY_CONST
 _FK_FOREIGN_KEY = _FK_FOREIGN_KEY_CONST
 _FK_NOT_JOIN_KEY_SQL = _FK_NOT_JOIN_KEY_SQL_CONST
-_fk_relationship_cols_ensured = False
+_fk_relationship_cols_ensured: set = set()  # output (catalog, schema) pairs already ensured
 
 
 def _normalize_fk_kind(kind: Optional[str]) -> str:
@@ -589,13 +605,14 @@ def _ensure_fk_relationship_columns():
     present; if fk_predictions does not exist yet (_ensure_column returns False),
     the flag stays False so a later call retries once the table appears."""
     global _fk_relationship_cols_ensured
-    if _fk_relationship_cols_ensured:
+    if current_output() in _fk_relationship_cols_ensured:
         return
     tbl = fq("fk_predictions")
     ok = _ensure_column(tbl, "relationship_kind", "STRING")
     ok = _ensure_column(tbl, "is_composite", "BOOLEAN") and ok
     ok = _ensure_column(tbl, "join_condition", "STRING") and ok
-    _fk_relationship_cols_ensured = ok
+    if ok:
+        _fk_relationship_cols_ensured.add(current_output())
 
 
 def _safe_sql_str(s: Optional[str]) -> str:
@@ -610,13 +627,13 @@ def _esc_sql(s) -> str:
     return str(s or "").replace("'", "''")
 
 
-_labeled_table_ensured = False
+_labeled_table_ensured: set = set()  # output (catalog, schema) pairs already ensured
 _review_column_ensured: set[str] = set()
 
 
 def _ensure_labeled_updates_table():
     global _labeled_table_ensured
-    if _labeled_table_ensured:
+    if current_output() in _labeled_table_ensured:
         return
     execute_sql(
         f"""
@@ -632,19 +649,19 @@ def _ensure_labeled_updates_table():
         ) COMMENT 'History of human corrections from metadata review app'
         """
     )
-    _labeled_table_ensured = True
+    _labeled_table_ensured.add(current_output())
 
 
 def _ensure_review_updated_at(table_key: str):
     global _review_column_ensured
-    if table_key in _review_column_ensured:
+    if fq(table_key) in _review_column_ensured:
         return
     try:
         execute_sql(f"ALTER TABLE {fq(table_key)} ADD COLUMN review_updated_at TIMESTAMP")
-        _review_column_ensured.add(table_key)
+        _review_column_ensured.add(fq(table_key))
     except Exception as e:
         if "already exists" in str(e).lower():
-            _review_column_ensured.add(table_key)
+            _review_column_ensured.add(fq(table_key))
         else:
             logger.warning("_ensure_review_updated_at(%s) failed: %s", table_key, e)
 
@@ -673,10 +690,19 @@ def _kg_noise_filter(alias: str = "") -> str:
     )
 
 
+def _lakebase_serves_current_output() -> bool:
+    """The Lakebase graph is synced from home only."""
+    cat, sch = current_output()
+    return (cat.lower(), sch.lower()) == (CATALOG.lower(), SCHEMA.lower())
+
+
 def graph_query(sql: str) -> list[dict]:
-    """Query graph tables: try Lakebase PG first, fall back to UC Delta tables."""
+    """Query graph tables: try Lakebase PG first, fall back to UC Delta tables.
+
+    Lakebase holds only the home schema's graph, so a request for another Deployment's output
+    always reads UC Delta (slower, but the right data)."""
     global _pg_fallback_warned
-    if pg_configured():
+    if pg_configured() and _lakebase_serves_current_output():
         try:
             return pg_execute(sql)
         except HTTPException:
@@ -890,6 +916,100 @@ class OBOMiddleware(BaseHTTPMiddleware):
         return response
 
 
+DEPLOYMENT_HEADER = "X-Dbxmetagen-Deployment"
+_REGISTRY_TTL_S = 30.0
+_registry_cache: dict = {"at": 0.0, "rows": None}
+
+
+def _registry_snapshot(force: bool = False) -> list:
+    """Active Deployments (TTL-cached). Also refreshes the strict-fallback flag."""
+    import time as _t
+    if not force and _registry_cache["rows"] is not None and _t.time() - _registry_cache["at"] < _REGISTRY_TTL_S:
+        return _registry_cache["rows"]
+    try:
+        rows = _load_deployments(create_if_missing=False)
+    except Exception as e:
+        if _is_missing_table_error(e):
+            rows = []   # registry never created: no Deployments yet
+        elif _registry_cache["rows"] is not None:
+            # A transient failure must not read as "no Deployments" (that would send a
+            # Deployment tab's work to home). Keep the last good snapshot and retry soon.
+            logger.warning("Deployment registry read failed (%s); keeping last snapshot", e)
+            _registry_cache["at"] = _t.time() - _REGISTRY_TTL_S + 5
+            return _registry_cache["rows"]
+        else:
+            raise RegistryUnavailable(f"Deployment registry unavailable: {e}") from e
+    _registry_cache.update(at=_t.time(), rows=rows)
+    home_fq = f"{CATALOG}.{SCHEMA}".lower()
+    _xc.set_multi_output(any(d.output_fq(CATALOG, SCHEMA) != home_fq for d in rows))
+    return rows
+
+
+class RegistryUnavailable(RuntimeError):
+    """The registry could not be read and no earlier snapshot exists."""
+
+
+def _is_missing_table_error(e: Exception) -> bool:
+    msg = str(e)
+    return ("TABLE_OR_VIEW_NOT_FOUND" in msg or "SCHEMA_NOT_FOUND" in msg
+            or (isinstance(e, HTTPException) and getattr(e, "status_code", None) == 404))
+
+
+def _invalidate_registry_cache() -> None:
+    _registry_cache.update(at=0.0, rows=None)
+    _GENIE_BUNDLE_CACHE.clear()
+
+
+def _context_for(deployment_id: Optional[str]) -> ExecutionContext:
+    """Resolve a request's output target. The registry is the allowlist: request text is only
+    compared against registry ids, never put into SQL. Unknown/inactive id -> ValueError."""
+    rows = _registry_snapshot()
+    if deployment_id:
+        d = next((x for x in rows if x.deployment_id == deployment_id), None)
+        if d is None:
+            raise ValueError("Unknown or inactive Deployment")
+    else:
+        d = next((x for x in rows if x.is_default), None)
+    if d is None:
+        return _xc.home_context()
+    return ExecutionContext(
+        catalog=d.output_catalog or CATALOG, schema=d.output_schema or SCHEMA,
+        deployment_id=d.deployment_id, revision=d.revision, ontology_bundle=d.ontology_bundle or "",
+    )
+
+
+class DeploymentMiddleware(BaseHTTPMiddleware):
+    """Set the active Deployment (output schema) for each /api request.
+
+    Order: X-Dbxmetagen-Deployment header, then ?deployment_id= (downloads, SSE, <img>), then the
+    registry default, then home. Registry endpoints themselves run without a Deployment context.
+    """
+    async def dispatch(self, request: Request, call_next):
+        path = request.url.path
+        # /api: the app; /mcp: the optional agent MCP route (its tools read output tables too).
+        if not (path.startswith("/api/") or path.startswith("/mcp")) or path.startswith("/api/deployments"):
+            return await call_next(request)
+        dep_id = request.headers.get(DEPLOYMENT_HEADER) or request.query_params.get("deployment_id") or ""
+        from starlette.concurrency import run_in_threadpool
+        from starlette.responses import JSONResponse as _JR
+        try:
+            ctx = await run_in_threadpool(_context_for, dep_id.strip() or None)
+        except ValueError:
+            # The header lets the UI tell a stale stored id apart from other 400s and reset it.
+            return _JR({"detail": "Unknown or inactive Deployment"}, status_code=400,
+                       headers={"X-Dbxmetagen-Deployment-Error": "unknown"})
+        except RegistryUnavailable as e:
+            return _JR({"detail": str(e)}, status_code=503)
+        token = _xc.set_context(ctx)
+        try:
+            response: Response = await call_next(request)
+        finally:
+            _xc.reset_context(token)
+        if ctx.deployment_id:
+            response.headers["X-Dbxmetagen-Deployment"] = ctx.deployment_id
+        return response
+
+
 class DebugRoutingMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
@@ -903,7 +1023,15 @@ class DebugRoutingMiddleware(BaseHTTPMiddleware):
 
 
 app.add_middleware(DebugRoutingMiddleware)
+app.add_middleware(DeploymentMiddleware)
 app.add_middleware(OBOMiddleware)
+
+
+@app.exception_handler(MissingDeploymentContext)
+async def _missing_ctx_handler(request, exc):
+    from starlette.responses import JSONResponse as _JR
+    logger.error("Missing Deployment context on %s: %s", request.url.path, exc)
+    return _JR({"detail": str(exc)}, status_code=409)
 
 
 @app.get("/api/health")
@@ -948,8 +1076,8 @@ def get_config():
     except Exception:
         pass
     return {
-        "catalog_name": CATALOG,
-        "schema_name": SCHEMA,
+        "catalog_name": out_catalog(),
+        "schema_name": out_schema(),
         "model": _LLM_MODEL,
         "sample_size": int(os.environ.get("SAMPLE_SIZE", "5")),
         "apply_ddl": os.environ.get("APPLY_DDL", "false").lower() == "true",
@@ -1013,24 +1141,24 @@ def auth_check():
         "catalog_error": None,
         "has_schema_access": False,
         "schema_error": None,
-        "catalog": CATALOG,
-        "schema": SCHEMA,
+        "catalog": out_catalog(),
+        "schema": out_schema(),
     }
 
     if not _OBO_ENABLED:
         result["message"] = "OBO is disabled; all operations use the app service principal."
 
     try:
-        execute_sql(f"USE CATALOG `{CATALOG}`")
+        execute_sql(f"USE out_catalog() `{out_catalog()}`")
         result["has_catalog_access"] = True
     except Exception as e:
         result["catalog_error"] = str(getattr(e, "detail", e))
         return result
     try:
-        rows = execute_sql(f"SHOW SCHEMAS IN `{CATALOG}` LIKE '{SCHEMA}'")
+        rows = execute_sql(f"SHOW SCHEMAS IN `{out_catalog()}` LIKE '{out_schema()}'")
         result["has_schema_access"] = len(rows) > 0
         if not result["has_schema_access"]:
-            result["schema_error"] = f"Schema '{SCHEMA}' not found in catalog '{CATALOG}'"
+            result["schema_error"] = f"Schema '{out_schema()}' not found in catalog '{out_catalog()}'"
     except Exception as e:
         result["schema_error"] = str(getattr(e, "detail", e))
     return result
@@ -1141,6 +1269,9 @@ class JobRunRequest(BaseModel):
     # Per-run opt-in to skip applying to certified assets (warn policy). block always skips,
     # allow never skips -- enforced by the job via certified_apply_policy regardless of this.
     skip_certified_assets: bool = False
+    # Launch from a registered Deployment: the server resolves scope, bundle, domain and output
+    # target from the registry and ignores the client's values for those fields.
+    deployment_id: Optional[str] = None
     extra_params: dict = {}
 
 
@@ -1402,13 +1533,7 @@ def run_job(req: JobRunRequest):
         # Prefer direct lookup in known job IDs (exact or substring match)
         target_job_id = None
         if _KNOWN_JOB_IDS:
-            if req.job_name in _KNOWN_JOB_IDS:
-                target_job_id = _KNOWN_JOB_IDS[req.job_name]
-            else:
-                for name, jid in _KNOWN_JOB_IDS.items():
-                    if req.job_name in name or name in req.job_name:
-                        target_job_id = jid
-                        break
+            target_job_id = _match_known_job(req.job_name, _KNOWN_JOB_IDS)
             if target_job_id:
                 logger.info(
                     "Resolved job_name '%s' via known IDs -> %d",
@@ -1445,6 +1570,34 @@ def run_job(req: JobRunRequest):
                 )
     else:
         raise HTTPException(400, detail="Provide job_id or job_name")
+    snap = None
+    if req.deployment_id:
+        snap = _deployment_snapshot(req.deployment_id)   # 404 / 400 (empty scope) on failure
+        job_label = _job_label(ws, target_job_id, req.job_name)
+        if not snap.is_home and any(k in job_label for k in _HOME_ONLY_JOB_KEYWORDS):
+            raise HTTPException(400, detail=(
+                "This job writes to fixed home destinations (e.g. the Lakebase graph) and can't run "
+                f"for a Deployment whose output is {snap.output_catalog}.{snap.output_schema}."))
+        req.catalog_name = snap.output_catalog
+        req.schema_name = snap.output_schema
+        req.table_names = ",".join(snap.table_names)
+        req.ontology_bundle = snap.ontology_bundle or None
+        req.domain_config = snap.domain_config or None
+    else:
+        # No explicit Deployment launch, but the request runs in a tab that works on one: the
+        # output target and ontology come from that Deployment (one ontology per output
+        # schema); the table scope stays as chosen.
+        ctx = _xc.current_context()
+        if ctx is not None and ctx.deployment_id:
+            job_label = _job_label(ws, target_job_id, req.job_name)
+            if not ctx.is_home and any(k in job_label for k in _HOME_ONLY_JOB_KEYWORDS):
+                raise HTTPException(400, detail=(
+                    "This job writes to fixed home destinations (e.g. the Lakebase graph) and can't run "
+                    f"for output {ctx.catalog}.{ctx.schema}."))
+            req.catalog_name = ctx.catalog
+            req.schema_name = ctx.schema
+            if ctx.ontology_bundle:
+                req.ontology_bundle = ctx.ontology_bundle
     params = {}
     if req.table_names:
         params["table_names"] = req.table_names
@@ -1484,11 +1637,37 @@ def run_job(req: JobRunRequest):
         params["ontology_bundle"] = req.ontology_bundle
         # ontology_bundle may legitimately be a path (handled job-side); only probe the
         # Volume for plain bundle keys.
-        if _is_safe_bundle_key(req.ontology_bundle) and _load_bundle_from_volume(req.ontology_bundle) is not None:
+        if (
+            not is_ontology_disabled(req.ontology_bundle)
+            and _is_safe_bundle_key(req.ontology_bundle)
+            and _load_bundle_from_volume(req.ontology_bundle) is not None
+        ):
             params["ontology_config_path"] = f"{_volume_bundle_prefix()}/{req.ontology_bundle}.yaml"
     if req.domain_config:
         params["domain_config_path"] = _resolve_domain_config_path(req.domain_config)
+    # Shared app-managed inputs (customer context, acronyms, column descriptions, app-saved
+    # bundles) live in the app's home schema. Point the job at them explicitly, so a run whose
+    # output goes to another schema still uses them. Only for jobs that declare the params
+    # (older deployed jobs may not), and never overriding an explicit caller value.
+    if {"context_catalog_name", "context_schema_name"} <= _job_param_names(ws, target_job_id):
+        params.setdefault("context_catalog_name", CATALOG)
+        params.setdefault("context_schema_name", SCHEMA)
     params.update(req.extra_params)
+    if snap is not None:
+        # Registry values win over anything in extra_params.
+        params.update({"catalog_name": snap.output_catalog, "schema_name": snap.output_schema,
+                       "table_names": ",".join(snap.table_names)})
+        if snap.ontology_bundle:
+            params["ontology_bundle"] = snap.ontology_bundle
+        if {"deployment_id", "deployment_revision"} <= _job_param_names(ws, target_job_id):
+            params["deployment_id"] = snap.deployment_id
+            params["deployment_revision"] = str(snap.revision)
+    else:
+        _ctx = _xc.current_context()
+        if _ctx is not None and _ctx.deployment_id:
+            params.update({"catalog_name": _ctx.catalog, "schema_name": _ctx.schema})
+            if _ctx.ontology_bundle:
+                params["ontology_bundle"] = _ctx.ontology_bundle
     try:
         run = ws.jobs.run_now(job_id=target_job_id, job_parameters=params)
     except Exception as e:
@@ -1501,7 +1680,68 @@ def run_job(req: JobRunRequest):
     with _job_list_lock:
         _job_list_cache.clear()
     invalidate_query_caches()
+    if snap is not None:
+        _record_deployment_run(run.run_id, target_job_id, snap)
+        return {"run_id": run.run_id, "deployment_id": snap.deployment_id,
+                "output_fq": f"{snap.output_catalog}.{snap.output_schema}", "is_home": snap.is_home}
     return {"run_id": run.run_id}
+
+
+def _match_known_job(job_name: str, known: dict):
+    """Resolve a requested job name (e.g. '_full_analytics_pipeline_serverless') to a known id.
+
+    Exact match first (ignoring a leading '_' and trailing '_job'), then the LONGEST known
+    name contained in the request, then the shortest known name containing the request.
+    Plain first-substring-wins matched '_full_analytics_pipeline_serverless' to the classic
+    'full_analytics_pipeline' job, so the app's serverless option launched classic compute.
+    """
+    if not job_name or not known:
+        return None
+    if job_name in known:
+        return known[job_name]
+    norm = job_name.strip("_")
+    if norm.endswith("_job"):
+        norm = norm[: -len("_job")]
+    if norm in known:
+        return known[norm]
+    inside = [n for n in known if n in job_name]
+    if inside:
+        return known[max(inside, key=len)]
+    outside = [n for n in known if job_name in n]
+    if outside:
+        return known[min(outside, key=len)]
+    return None
+
+
+def _job_label(ws, job_id, job_name: Optional[str]) -> str:
+    """Name used for the home-only guard: the request's job_name, else the known-jobs key for
+    the id, else the job's own name. A launch by id must not slip past the guard."""
+    if job_name:
+        return job_name.lower()
+    for name, jid in (_KNOWN_JOB_IDS or {}).items():
+        if str(jid) == str(job_id):
+            return name.lower()
+    try:
+        return (ws.jobs.get(job_id=job_id).settings.name or str(job_id)).lower()
+    except Exception:
+        return str(job_id)
+
+
+_JOB_PARAM_NAMES_CACHE: dict = {}
+
+
+def _job_param_names(ws, job_id) -> set:
+    """Job-level parameter names for job_id (cached; empty set if the lookup fails)."""
+    if job_id in _JOB_PARAM_NAMES_CACHE:
+        return _JOB_PARAM_NAMES_CACHE[job_id]
+    try:
+        params = ws.jobs.get(job_id=job_id).settings.parameters or []
+        names = {p.name for p in params if getattr(p, "name", None)}
+    except Exception as e:
+        logger.info("Could not read parameters of job %s: %s", job_id, e)
+        return set()
+    _JOB_PARAM_NAMES_CACHE[job_id] = names
+    return names
 
 
 def _latest_task_attempts(run_tasks):
@@ -2226,7 +2466,7 @@ def generate_ddl(body: GenerateDDLBody):
             current_user = ws.current_user.me().user_name.split("@")[0]
         except Exception:
             pass
-        vol_path = f"/Volumes/{CATALOG}/{SCHEMA}/{volume_name}/{current_user}/{current_date}/generated_ddl_{ddl_type}_{ts}.sql"
+        vol_path = f"/Volumes/{out_catalog()}/{out_schema()}/{volume_name}/{current_user}/{current_date}/generated_ddl_{ddl_type}_{ts}.sql"
         try:
             ws.files.upload(vol_path, io.BytesIO(sql.encode("utf-8")), overwrite=True)
             logger.info("DDL written to volume: %s", vol_path)
@@ -2443,7 +2683,7 @@ def publish_governed_tags(body: PublishGovernedTagsBody):
     from types import SimpleNamespace
     from dbxmetagen import governed_tags
     cfg = SimpleNamespace(
-        catalog_name=CATALOG, schema_name=SCHEMA,
+        catalog_name=out_catalog(), schema_name=out_schema(),
         table_names=(body.table_names or ""),
         enable_governed_tags=_ENABLE_GOVERNED_TAGS,
         governed_domain_tag_name=_GOVERNED_DOMAIN_TAG,
@@ -2571,8 +2811,8 @@ def _build_metric_view_ddl(
         return []
     if not rows:
         return []
-    default_cat = target_catalog or CATALOG
-    default_sch = target_schema or SCHEMA
+    default_cat = target_catalog or out_catalog()
+    default_sch = target_schema or out_schema()
     stmts: list[str] = []
     for row in rows:
         defn = json.loads(row["json_definition"]) if isinstance(row["json_definition"], str) else row["json_definition"]
@@ -2704,11 +2944,11 @@ def generate_ddl_bundle(body: DDLBundleBody):
         )
 
     if body.target_catalog or body.target_schema:
-        target_cat = body.target_catalog or CATALOG
-        target_sch = body.target_schema or SCHEMA
+        target_cat = body.target_catalog or out_catalog()
+        target_sch = body.target_schema or out_schema()
         for key in sections:
             if key != "metric_views":
-                sections[key] = _rewrite_ddl_catalog_schema(sections[key], CATALOG, SCHEMA, target_cat, target_sch)
+                sections[key] = _rewrite_ddl_catalog_schema(sections[key], out_catalog(), out_schema(), target_cat, target_sch)
 
     parts = []
     total_count = 0
@@ -2736,7 +2976,7 @@ def generate_ddl_bundle(body: DDLBundleBody):
         except Exception:
             pass
         type_slug = "_".join(sorted(requested))[:60]
-        vol_path = f"/Volumes/{CATALOG}/{SCHEMA}/{volume_name}/{current_user}/{current_date}/ddl_bundle_{type_slug}_{ts}.sql"
+        vol_path = f"/Volumes/{out_catalog()}/{out_schema()}/{volume_name}/{current_user}/{current_date}/ddl_bundle_{type_slug}_{ts}.sql"
         try:
             ws.files.upload(vol_path, io.BytesIO(sql.encode("utf-8")), overwrite=True)
             logger.info("DDL bundle written to volume: %s", vol_path)
@@ -3136,7 +3376,7 @@ def export_to_volume(body: ExportVolumeRequest):
         ext = "tsv"
 
     type_suffix = f"_{body.metadata_type}" if body.metadata_type else ""
-    vol_path = f"/Volumes/{CATALOG}/{SCHEMA}/{volume_name}/{current_user}/{current_date}/review_export{type_suffix}_{ts}.{ext}"
+    vol_path = f"/Volumes/{out_catalog()}/{out_schema()}/{volume_name}/{current_user}/{current_date}/review_export{type_suffix}_{ts}.{ext}"
     try:
         ws.files.upload(vol_path, io.BytesIO(content) if isinstance(content, bytes) else io.BytesIO(content), overwrite=True)
     except Exception as e:
@@ -3153,7 +3393,7 @@ def export_to_volume(body: ExportVolumeRequest):
 def list_volume_files():
     """List importable TSV/Excel files in the volume for the current user."""
     volume_name = os.environ.get("VOLUME_NAME", "generated_metadata")
-    base = f"/Volumes/{CATALOG}/{SCHEMA}/{volume_name}"
+    base = f"/Volumes/{out_catalog()}/{out_schema()}/{volume_name}"
     ws = _get_effective_client()
     results = []
 
@@ -3308,7 +3548,7 @@ async def import_reviewed_upload(file: UploadFile = File(...)):
         pass
     from datetime import datetime
     current_date = datetime.now().strftime("%Y%m%d")
-    vol_path = f"/Volumes/{CATALOG}/{SCHEMA}/{volume_name}/{current_user}/reviewed_outputs/{current_date}/{filename}"
+    vol_path = f"/Volumes/{out_catalog()}/{out_schema()}/{volume_name}/{current_user}/reviewed_outputs/{current_date}/{filename}"
     try:
         ws.files.upload(vol_path, io.BytesIO(content), overwrite=True)
     except Exception as e:
@@ -3336,8 +3576,8 @@ def get_discovery_diff(
     schema: Optional[str] = Query(None, description="Schema name (default: env SCHEMA_NAME)"),
 ):
     """Return the latest discovery diff report for the given catalog/schema."""
-    cat = catalog or CATALOG
-    sch = schema or SCHEMA
+    cat = catalog or out_catalog()
+    sch = schema or out_schema()
     if not cat or not sch:
         raise HTTPException(400, "catalog and schema required (or set CATALOG_NAME, SCHEMA_NAME)")
     if not _SAFE_IDENT_RE.match(cat) or not _SAFE_IDENT_RE.match(sch):
@@ -3381,8 +3621,12 @@ def get_discovery_diff(
 
 @app.get("/api/ontology/entities")
 def get_ontology_entities(limit: int = 200):
-    q = f"SELECT * FROM {fq('ontology_entities')} ORDER BY confidence DESC LIMIT {limit}"
-    return execute_sql(q)
+    q = f"SELECT * FROM {fq('ontology_entities')} ORDER BY confidence DESC LIMIT {min(int(limit), 2000)}"
+    try:
+        return execute_sql(q)
+    except Exception:
+        # Missing table (e.g. an output schema that runs with ontology_bundle='none').
+        return []
 
 
 @app.get("/api/ontology/relationships")
@@ -3430,31 +3674,54 @@ def get_ontology_summary():
         FROM {fq('ontology_entities')}
         GROUP BY entity_type ORDER BY count DESC
     """
-    return execute_sql(q)
+    try:
+        return execute_sql(q)
+    except Exception:
+        # Missing table (e.g. an output schema that runs with ontology_bundle='none').
+        return []
+
+
+@app.get("/api/ontology/fit")
+def get_ontology_fit():
+    """Per-bundle ontology fit numbers plus a warning for a low fit.
+
+    One-sided by design: a low score is evidence of misfit, a high score proves nothing
+    (a closed-list classifier can be confidently wrong), so only warnings are returned,
+    never a "good fit" verdict. Empty when the output schema has no ontology tables.
+    """
+    from dbxmetagen.ontology_fit import fit_summary_sql, fit_warning
+    try:
+        rows = execute_sql(fit_summary_sql(out_catalog(), out_schema()), timeout=60)
+    except Exception:
+        return {"bundles": []}
+    bundles = [{**r, "warning": fit_warning(r)} for r in rows]
+    # Legacy schemas can hold several ontologies; the supported layout is one per output schema.
+    mixed = len({b.get("bundle") for b in bundles}) > 1
+    return {"bundles": bundles, "mixed_bundles": mixed}
 
 
 @app.get("/api/ontology/turtle")
 def get_ontology_turtle():
     """Return the last generated Turtle file for the current schema."""
-    vol_path = f"/Volumes/{CATALOG}/{SCHEMA}/generated_metadata/ontology_output.ttl"
+    vol_path = f"/Volumes/{out_catalog()}/{out_schema()}/generated_metadata/ontology_output.ttl"
     ttl_candidates = [
         vol_path,
         os.path.join(os.path.dirname(__file__), "ontology_output.ttl"),
         os.path.join(os.path.dirname(__file__), "..", "ontology_output.ttl"),
-        f"/tmp/dbxmetagen_ontology_{SCHEMA}.ttl",
+        f"/tmp/dbxmetagen_ontology_{out_schema()}.ttl",
     ]
     for path in ttl_candidates:
         if os.path.isfile(path):
             with open(path, "r") as f:
                 content = f.read()
             return Response(content=content, media_type="text/turtle",
-                            headers={"Content-Disposition": f"attachment; filename=ontology_{SCHEMA}.ttl"})
+                            headers={"Content-Disposition": f"attachment; filename=ontology_{out_schema()}.ttl"})
     try:
         rows = execute_sql(f"SELECT * FROM read_files('{vol_path}') LIMIT 1")
         if rows:
             content = rows[0].get("value", "")
             return Response(content=content, media_type="text/turtle",
-                            headers={"Content-Disposition": f"attachment; filename=ontology_{SCHEMA}.ttl"})
+                            headers={"Content-Disposition": f"attachment; filename=ontology_{out_schema()}.ttl"})
     except Exception:
         pass
     return JSONResponse({"error": "No Turtle file found. Run ontology build with Turtle export enabled."}, status_code=404)
@@ -3780,18 +4047,18 @@ def add_fk_prediction(body: FKAddBody):
 # ---------------------------------------------------------------------------
 # Ontology graph store (lazy singleton for SPARQL endpoint)
 # ---------------------------------------------------------------------------
-_ontology_graph_store = None
+_ontology_graph_store: dict = {}  # per output (catalog, schema)
 _ontology_graph_lock = threading.Lock()
 
 
 def _get_ontology_graph_store():
     """Lazy-load OntologyGraphStore from Turtle files."""
-    global _ontology_graph_store
-    if _ontology_graph_store is not None:
-        return _ontology_graph_store
+    out = current_output()
+    if out in _ontology_graph_store:
+        return _ontology_graph_store[out]
     with _ontology_graph_lock:
-        if _ontology_graph_store is not None:
-            return _ontology_graph_store
+        if out in _ontology_graph_store:
+            return _ontology_graph_store[out]
         try:
             from dbxmetagen.ontology_graph_store import OntologyGraphStore, is_available
             if not is_available():
@@ -3802,12 +4069,12 @@ def _get_ontology_graph_store():
             return None
 
         store = OntologyGraphStore()
-        vol_path = f"/Volumes/{CATALOG}/{SCHEMA}/generated_metadata/ontology_output.ttl"
+        vol_path = f"/Volumes/{out_catalog()}/{out_schema()}/generated_metadata/ontology_output.ttl"
         ttl_candidates = [
             vol_path,
             os.path.join(os.path.dirname(__file__), "ontology_output.ttl"),
             os.path.join(os.path.dirname(__file__), "..", "ontology_output.ttl"),
-            f"/tmp/dbxmetagen_ontology_{SCHEMA}.ttl",
+            f"/tmp/dbxmetagen_ontology_{out_schema()}.ttl",
         ]
         loaded = False
         for path in ttl_candidates:
@@ -3817,7 +4084,7 @@ def _get_ontology_graph_store():
                 break
         if not loaded:
             logger.info("No Turtle file found for SPARQL store -- store empty until build runs")
-        _ontology_graph_store = store
+        _ontology_graph_store[out] = store
         return store
 
 
@@ -4056,6 +4323,10 @@ def _check_bundle_key(bundle_key: str) -> str:
     """
     if not _is_safe_bundle_key(bundle_key):
         raise HTTPException(400, detail=f"Invalid bundle name: {bundle_key!r}")
+    if is_reserved_bundle_name(bundle_key):
+        raise HTTPException(
+            400, detail=f"'{bundle_key}' is reserved (it turns the ontology off) and can't be a bundle name"
+        )
     return bundle_key
 
 
@@ -4423,8 +4694,8 @@ def get_edge_catalog(
     bundle: str = Query("general", description="Ontology bundle key for edge definitions"),
 ):
     """Return the edge catalog from the bundle YAML and ontology_relationships counts."""
-    cat = catalog or CATALOG
-    sch = schema or SCHEMA
+    cat = catalog or out_catalog()
+    sch = schema or out_schema()
     if not cat or not sch:
         return {"edges": []}
     _validate_filter(cat, "catalog")
@@ -6502,8 +6773,8 @@ def patch_fk_prediction(body: FKReviewBody):
 def viz_fk_map():
     """Composite data for FK Map visualization. Cached 60s."""
     with _coverage_lock:
-        if "fk_map" in _coverage_cache:
-            return _coverage_cache["fk_map"]
+        if f"fk_map:{current_output()}" in _coverage_cache:
+            return _coverage_cache[f"fk_map:{current_output()}"]
     tables = graph_query(
         "SELECT id, node_type, domain, security_level, comment "
         "FROM public.graph_nodes WHERE node_type='table' ORDER BY id"
@@ -6518,7 +6789,7 @@ def viz_fk_map():
     )
     result = {"tables": tables, "fk_edges": fk_edges, "clusters": clusters}
     with _coverage_lock:
-        _coverage_cache["fk_map"] = result
+        _coverage_cache[f"fk_map:{current_output()}"] = result
     return result
 
 
@@ -6530,10 +6801,10 @@ def viz_fk_map():
 @app.get("/api/coverage/summary")
 def get_coverage_summary(catalog: Optional[str] = None):
     """Coverage summary: profiled vs unprofiled tables. Cached 60s."""
-    cat = catalog or CATALOG
+    cat = catalog or out_catalog()
     if not re.fullmatch(r"[a-zA-Z0-9_\-]+", cat):
         raise HTTPException(status_code=400, detail="Invalid catalog name")
-    cache_key = f"summary:{cat}"
+    cache_key = f"summary:{current_output()}:{cat}"
     with _coverage_lock:
         if cache_key in _coverage_cache:
             return _coverage_cache[cache_key]
@@ -6578,8 +6849,8 @@ def get_coverage_summary(catalog: Optional[str] = None):
 @app.get("/api/coverage/type-breakdown")
 def get_coverage_type_breakdown(catalog: Optional[str] = None):
     """Count tables per table_type. Cached 60s."""
-    cat = catalog or CATALOG
-    cache_key = f"type_breakdown:{cat}"
+    cat = catalog or out_catalog()
+    cache_key = f"type_breakdown:{current_output()}:{cat}"
     with _coverage_lock:
         if cache_key in _coverage_cache:
             return _coverage_cache[cache_key]
@@ -6601,7 +6872,7 @@ def get_coverage_type_breakdown(catalog: Optional[str] = None):
 @app.get("/api/coverage/metadata-summary")
 def get_coverage_metadata_summary(catalog: Optional[str] = None, schema: Optional[str] = None):
     """Metadata completeness rates. Cached 60s."""
-    cache_key = f"meta_summary:{catalog}:{schema}"
+    cache_key = f"meta_summary:{current_output()}:{catalog}:{schema}"
     with _coverage_lock:
         if cache_key in _coverage_cache:
             return _coverage_cache[cache_key]
@@ -6656,7 +6927,7 @@ def get_coverage_metadata_summary(catalog: Optional[str] = None, schema: Optiona
 @app.get("/api/coverage/tables")
 def get_coverage_tables(catalog: Optional[str] = None, schema: Optional[str] = None, kb_only: bool = False):
     """List individual tables and whether they've been profiled."""
-    cat = catalog or CATALOG
+    cat = catalog or out_catalog()
     conditions = [f"t.table_catalog = '{cat}'"]
     if schema:
         conditions.append(f"t.table_schema = '{schema}'")
@@ -7057,12 +7328,12 @@ def list_kb_tables(catalog: str, schema: str):
 # Semantic Layer endpoints
 # ---------------------------------------------------------------------------
 
-_sl_tables_ensured = False
+_sl_tables_ensured: set = set()  # output (catalog, schema) pairs already ensured
 
 
 def _ensure_semantic_layer_tables():
     global _sl_tables_ensured
-    if _sl_tables_ensured:
+    if current_output() in _sl_tables_ensured:
         return
     _TABLE_DDLS = [
         f"""CREATE TABLE IF NOT EXISTS {fq('semantic_layer_questions')} (
@@ -7119,7 +7390,7 @@ def _ensure_semantic_layer_tables():
         execute_sql(f"ALTER TABLE {fq('semantic_layer_profiles')} ADD COLUMNS (business_context STRING)")
     except Exception:
         pass
-    _sl_tables_ensured = True
+    _sl_tables_ensured.add(current_output())
     logger.info("Semantic layer tables ensured")
 
 
@@ -7416,7 +7687,7 @@ def delete_semantic_definition(
         pass
     # Trigger VS index sync so deletions propagate via CDF
     try:
-        vs_index_name = f"{CATALOG}.{SCHEMA}.{VS_INDEX_SUFFIX}"
+        vs_index_name = f"{out_catalog()}.{out_schema()}.{VS_INDEX_SUFFIX}"
         ws = _get_effective_client()
         ws.vector_search_indexes.sync_index(index_name=vs_index_name)
     except Exception:
@@ -7651,7 +7922,7 @@ def _sl_vs_enrich(questions: list[str], selected_tables: set[str]) -> str:
     """Phase 1a: Vector Search per question to discover relevant tables/columns."""
     try:
         from agent.metadata_tools import _get_vs_index, VS_INDEX_SUFFIX
-        vs_index_name = f"{CATALOG}.{SCHEMA}.{VS_INDEX_SUFFIX}"
+        vs_index_name = f"{out_catalog()}.{out_schema()}.{VS_INDEX_SUFFIX}"
         index = _get_vs_index(vs_index_name)
     except Exception:
         return ""
@@ -7812,7 +8083,7 @@ def _build_sl_context(
 ) -> str:
     """Build enriched context from KB tables, Vector Search, graph, and ontology. Cached 120s."""
     q_key = ",".join(sorted(questions)) if questions else ""
-    cache_key = f"{cat}.{sch}:" + ",".join(sorted(tables)) + ":" + q_key + ":" + (profile_id or "")
+    cache_key = f"{current_output()}|{cat}.{sch}:" + ",".join(sorted(tables)) + ":" + q_key + ":" + (profile_id or "")
     with _sl_context_lock:
         if cache_key in _sl_context_cache:
             return _sl_context_cache[cache_key]
@@ -7991,7 +8262,7 @@ def _build_sl_context(
 
     # --- Phase 1 enrichment: VS, Graph, Extended SQL (parallel) ---
     enrichment_parts: list[str] = []
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with _xc.ContextThreadPoolExecutor(max_workers=3) as pool:
         futures = {}
         if questions:
             futures["vs"] = pool.submit(_sl_vs_enrich, questions, selected_set)
@@ -8941,7 +9212,7 @@ def _fetch_erd_inputs(tables: list[str]) -> tuple[list, list, dict, list]:
     try:
         prof_rows = execute_sql(
             f"SELECT table_name, column_name, data_type, null_rate, cardinality_ratio, "
-            f"is_unique_candidate, has_numeric_stats FROM {CATALOG}.{SCHEMA}.column_profiling_stats "
+            f"is_unique_candidate, has_numeric_stats FROM {out_catalog()}.{out_schema()}.column_profiling_stats "
             f"WHERE table_name IN ({in_clause})"
         ) or []
         for r in prof_rows:
@@ -9095,7 +9366,7 @@ def get_erd_recommendation(
         return {"nodes": [], "edges": [], "sufficiency": {}, "schema_type": "SIMPLE",
                 "message": "No tables in scope. Select tables or a project first."}
 
-    cache_key = (tuple(sorted(table_list)), profile_id or project_id or "")
+    cache_key = (current_output(), tuple(sorted(table_list)), profile_id or project_id or "")
     if cache_key in _erd_cache:
         return _erd_cache[cache_key]
 
@@ -9957,7 +10228,7 @@ def _yaml_dry_run(defn: dict, include_materialization: bool = False) -> Optional
     try:
         yaml_body = _definition_to_yaml(defn, include_materialization=include_materialization)
         mv_name = defn.get("name", "dry_run_test")
-        dry_name = f"`{CATALOG}`.`{SCHEMA}`.`_mv_dryrun_{mv_name}`"
+        dry_name = f"`{out_catalog()}`.`{out_schema()}`.`_mv_dryrun_{mv_name}`"
         execute_sql(
             f"CREATE OR REPLACE VIEW {dry_name}\nWITH METRICS LANGUAGE YAML AS $$\n{yaml_body}$$",
             timeout=30,
@@ -10505,8 +10776,8 @@ def start_sl_generation(req: SemanticGenerateRequest):
     if not req.questions:
         raise HTTPException(400, detail="No questions provided")
 
-    cat = req.catalog_name or CATALOG
-    sch = req.schema_name or SCHEMA
+    cat = req.catalog_name or out_catalog()
+    sch = req.schema_name or out_schema()
     task_id = str(_uuid.uuid4())[:12]
     _sl_tasks[task_id] = {
         "status": "running",
@@ -10573,7 +10844,7 @@ def _cat_sch_from_source(source: str) -> tuple[str, str]:
     parts = source.split(".") if source else []
     if len(parts) >= 3:
         return parts[0], parts[1]
-    return CATALOG, SCHEMA
+    return out_catalog(), out_schema()
 
 
 def _parse_single_json(text: str) -> dict:
@@ -11116,8 +11387,8 @@ def export_metric_views_sql(catalog: Optional[str] = None, schema: Optional[str]
     )
     if not rows:
         raise HTTPException(404, detail="No applied metric view definitions found")
-    default_cat = catalog or CATALOG
-    default_sch = schema or SCHEMA
+    default_cat = catalog or out_catalog()
+    default_sch = schema or out_schema()
     statements = []
     for row in rows:
         defn = json.loads(row["json_definition"]) if isinstance(row["json_definition"], str) else row["json_definition"]
@@ -11184,7 +11455,7 @@ def improve_definition(definition_id: str, req: ImproveRequest | None = None):
         raise HTTPException(400, detail="Cannot improve an applied metric view. Drop it first or improve a validated (unapplied) version.")
     defn = json.loads(row["json_definition"]) if isinstance(row["json_definition"], str) else row["json_definition"]
     source = defn.get("source", row.get("source_table", ""))
-    src_cat, src_sch = _cat_sch_from_source(source) if source else (CATALOG, SCHEMA)
+    src_cat, src_sch = _cat_sch_from_source(source) if source else (out_catalog(), out_schema())
     context = _build_sl_context([source], src_cat, src_sch) if source else ""
     ref_rules = _load_agent_reference("metric_view_reference.json", ["measure_patterns", "yaml_syntax_rules"])
 
@@ -12124,7 +12395,7 @@ def _run_mv_test_queries_bg(task_id: str, queries: list):
             "sample_result": [], "health": {"status": "fail", "notes": ["Query did not complete."]},
         }
 
-    pool = ThreadPoolExecutor(max_workers=min(_MV_TEST_WORKERS, max(1, len(queries))))
+    pool = _xc.ContextThreadPoolExecutor(max_workers=min(_MV_TEST_WORKERS, max(1, len(queries))))
     try:
         futures = {pool.submit(_one, q): i for i, q in enumerate(queries)}
         try:
@@ -12217,8 +12488,8 @@ def run_mv_test_queries(definition_id: str, req: MvTestQueryRequest | None = Non
         raise HTTPException(400, detail="Definition has no measures to test.")
 
     allow_federated_full = bool(req.allow_federated_full) if req else False
-    mv_cat = row.get("deployed_catalog") or CATALOG
-    mv_sch = row.get("deployed_schema") or SCHEMA
+    mv_cat = row.get("deployed_catalog") or out_catalog()
+    mv_sch = row.get("deployed_schema") or out_schema()
     fq_mv = f"`{mv_cat}`.`{mv_sch}`.`{mv_name}`"
 
     federated = _is_federated_catalog(mv_cat)
@@ -12230,7 +12501,8 @@ def run_mv_test_queries(definition_id: str, req: MvTestQueryRequest | None = Non
     # opt-in (an explicit "run it now" action).
     import hashlib
     cache_key = (
-        f"{definition_id}:{hashlib.md5(json.dumps(defn, sort_keys=True).encode()).hexdigest()[:12]}"
+        f"{current_output()}:{definition_id}:"
+        f"{hashlib.md5(json.dumps(defn, sort_keys=True).encode()).hexdigest()[:12]}"
         f":{federated}:{allow_federated_full}"
     )
     if not allow_federated_full:
@@ -12378,7 +12650,7 @@ def _generate_questions_for_theme(
 
     wh = os.environ.get("WAREHOUSE_ID", "")
     ws = _get_effective_client()
-    assembler = GenieContextAssembler(ws, wh, CATALOG, SCHEMA)
+    assembler = GenieContextAssembler(ws, wh, out_catalog(), out_schema(), ontology_bundle=_genie_bundle_for(out_catalog(), out_schema()))
     ctx = assembler.assemble(tables, questions=None, metric_view_names=metric_view_names)
     ctx_text = ctx.get("context_text", "")
     if len(ctx_text) > 80000:
@@ -12509,7 +12781,7 @@ def _generate_questions_single(req: SuggestQuestionsRequest):
 
     wh = os.environ.get("WAREHOUSE_ID", "")
     ws = _get_effective_client()
-    assembler = GenieContextAssembler(ws, wh, CATALOG, SCHEMA)
+    assembler = GenieContextAssembler(ws, wh, out_catalog(), out_schema(), ontology_bundle=_genie_bundle_for(out_catalog(), out_schema()))
     ctx = assembler.assemble(
         req.table_identifiers, questions=None, metric_view_names=req.metric_view_names,
     )
@@ -12633,7 +12905,7 @@ def genie_generate(req: GenieGenerateRequest):
 
             _genie_tasks[task_id]["stage"] = "gathering_context"
             ctx_t0 = time.time()
-            assembler = GenieContextAssembler(ws, wh, CATALOG, SCHEMA)
+            assembler = GenieContextAssembler(ws, wh, out_catalog(), out_schema(), ontology_bundle=_genie_bundle_for(out_catalog(), out_schema()))
             ctx = assembler.assemble(
                 req.table_identifiers,
                 req.questions or None,
@@ -13324,8 +13596,7 @@ def genie_update_assist(req: GenieUpdateAssistRequest):
     wh = os.environ.get("WAREHOUSE_ID", "")
     if not wh:
         raise HTTPException(500, detail="WAREHOUSE_ID not configured")
-    cat = os.environ.get("CATALOG_NAME", "")
-    sch = os.environ.get("SCHEMA_NAME", "")
+    cat, sch = current_output()
     from dbxmetagen.genie.context import generate_section_assist
     result = generate_section_assist(
         ws=ws, warehouse_id=wh, catalog=cat, schema=sch,
@@ -14110,11 +14381,10 @@ def genie_analyze(req: GenieAnalyzeRequest):
         try:
             ws = _get_effective_client()
             wh = os.environ.get("WAREHOUSE_ID", "")
-            cat = os.environ.get("CATALOG_NAME", "")
-            sch = os.environ.get("SCHEMA_NAME", "")
+            cat, sch = current_output()
             if wh and cat:
                 from dbxmetagen.genie.context import GenieContextAssembler
-                assembler = GenieContextAssembler(ws, wh, cat, sch)
+                assembler = GenieContextAssembler(ws, wh, cat, sch, ontology_bundle=_genie_bundle_for(cat, sch))
                 ctx = assembler.assemble(req.table_identifiers)
                 from databricks_langchain import ChatDatabricks
                 llm2 = ChatDatabricks(endpoint=req.model_endpoint, temperature=0.1, max_tokens=4096, max_retries=1, request_timeout=120)
@@ -14265,7 +14535,7 @@ def genie_improve(req: GenieImproveRequest):
             ws = _get_effective_client()
             progress_q: queue.Queue = queue.Queue()
 
-            assembler = GenieContextAssembler(ws, wh, CATALOG, SCHEMA)
+            assembler = GenieContextAssembler(ws, wh, out_catalog(), out_schema(), ontology_bundle=_genie_bundle_for(out_catalog(), out_schema()))
             _ds = req.serialized_space.get("data_sources", {}) or {}
             table_ids = req.table_identifiers or [t.get("identifier", "") for t in _ds.get("tables", [])]
             # Improve must PRESERVE the space's composition: pass exactly the MV names the
@@ -14336,11 +14606,11 @@ def genie_improve(req: GenieImproveRequest):
 # ---------------------------------------------------------------------------
 
 
-_genie_versions_table_ready = False
+_genie_versions_table_ready: set = set()  # output (catalog, schema) pairs already ensured
 
 def _ensure_genie_versions_table():
     global _genie_versions_table_ready
-    if _genie_versions_table_ready:
+    if current_output() in _genie_versions_table_ready:
         return
     try:
         execute_sql(f"""
@@ -14350,7 +14620,7 @@ def _ensure_genie_versions_table():
                 updated_at TIMESTAMP, updated_by STRING
             )
         """, timeout=30)
-        _genie_versions_table_ready = True
+        _genie_versions_table_ready.add(current_output())
     except Exception as e:
         logger.warning("Could not create genie_space_versions table: %s", e)
 
@@ -15083,7 +15353,7 @@ def suggest_kpis(req: KpiSuggestRequest):
     from databricks_langchain import ChatDatabricks
 
     ws = _get_effective_client()
-    assembler = GenieContextAssembler(ws, wh, CATALOG, SCHEMA)
+    assembler = GenieContextAssembler(ws, wh, out_catalog(), out_schema(), ontology_bundle=_genie_bundle_for(out_catalog(), out_schema()))
     kpi_context, dominant_domain, col_by_table = _build_kpi_context(assembler, req.table_identifiers)
 
     biz_ctx_block = ""
@@ -15341,7 +15611,7 @@ def list_genie_available_spaces():
         # so get_workspace_client() returns an empty list even when the user can
         # see many spaces. Every other Genie endpoint uses _get_effective_client().
         puller = GenieSQLPuller(
-            GenieSQLPullerConfig(catalog_name=CATALOG, schema_name=SCHEMA),
+            GenieSQLPullerConfig(catalog_name=out_catalog(), schema_name=out_schema()),
             ws=_get_effective_client(),
         )
         spaces = puller.list_spaces()
@@ -15370,7 +15640,7 @@ def pull_genie_sql(req: PullGenieSQLRequest):
         raise HTTPException(400, detail="Provide space_ids and/or title_contains.")
 
     cfg = GenieSQLPullerConfig(
-        catalog_name=CATALOG, schema_name=SCHEMA, endpoint_name=VS_ENDPOINT,
+        catalog_name=out_catalog(), schema_name=out_schema(), endpoint_name=VS_ENDPOINT,
         space_ids=req.space_ids, title_contains=req.title_contains,
         include_sample_questions=req.include_sample_questions,
     )
@@ -15421,17 +15691,17 @@ def pull_genie_sql(req: PullGenieSQLRequest):
     return {"examples_written": written, "spaces_pulled": len(set(r["space_id"] for r in rows)), **index_info}
 
 
-_genie_sql_examples_ready = False
+_genie_sql_examples_ready: set = set()  # output (catalog, schema) pairs already ensured
 
 
 def _ensure_genie_sql_examples_table(fq_documents: str):
     global _genie_sql_examples_ready
-    if _genie_sql_examples_ready:
+    if current_output() in _genie_sql_examples_ready:
         return
     from dbxmetagen.genie_sql_puller import create_table_sql
     try:
         execute_sql(create_table_sql(fq_documents), timeout=30)
-        _genie_sql_examples_ready = True
+        _genie_sql_examples_ready.add(current_output())
     except Exception as e:
         logger.warning("Could not create genie_sql_examples table: %s", e)
 
@@ -15842,7 +16112,7 @@ def agent_stats():
     if stats["vs_documents"] == 0:
         try:
             ws = get_workspace_client()
-            vs_index_name = f"{CATALOG}.{SCHEMA}.{VS_INDEX_SUFFIX}"
+            vs_index_name = f"{out_catalog()}.{out_schema()}.{VS_INDEX_SUFFIX}"
             idx = ws.vector_search_indexes.get_index(vs_index_name)
             if idx.status and hasattr(idx.status, "indexed_row_count"):
                 count = idx.status.indexed_row_count or 0
@@ -15926,7 +16196,7 @@ class VectorSearchRequest(BaseModel):
 @app.get("/api/vector/status")
 def vector_status():
     """Get VS endpoint and index status + document counts."""
-    vs_index_name = f"{CATALOG}.{SCHEMA}.{VS_INDEX_SUFFIX}"
+    vs_index_name = f"{out_catalog()}.{out_schema()}.{VS_INDEX_SUFFIX}"
     result: dict = {"endpoint_name": VS_ENDPOINT, "index_name": vs_index_name}
     try:
         ws = get_workspace_client()
@@ -15964,7 +16234,7 @@ def vector_status():
 @app.post("/api/vector/search")
 def vector_search(req: VectorSearchRequest):
     """Execute a similarity search against the metadata VS index."""
-    vs_index_name = f"{CATALOG}.{SCHEMA}.{VS_INDEX_SUFFIX}"
+    vs_index_name = f"{out_catalog()}.{out_schema()}.{VS_INDEX_SUFFIX}"
     try:
         index = _get_api_vs_index(vs_index_name)
         kwargs = dict(
@@ -16004,7 +16274,8 @@ def vector_sync():
             ws = get_workspace_client()
             run = ws.jobs.run_now(
                 job_id=job_id,
-                job_parameters={"incremental": "true"},
+                job_parameters={"incremental": "true",
+                                "catalog_name": out_catalog(), "schema_name": out_schema()},
             )
             with _job_list_lock:
                 _job_list_cache.clear()
@@ -16013,7 +16284,7 @@ def vector_sync():
             logger.error("build_vector_index run_now failed: %s", e)
             raise HTTPException(500, detail=f"Failed to trigger vector index build job: {e}")
 
-    vs_index_name = f"{CATALOG}.{SCHEMA}.{VS_INDEX_SUFFIX}"
+    vs_index_name = f"{out_catalog()}.{out_schema()}.{VS_INDEX_SUFFIX}"
     try:
         ws = get_workspace_client()
         ws.vector_search_indexes.sync_index(index_name=vs_index_name)
@@ -16047,7 +16318,7 @@ def _mv_sync_worker(task_id: str):
     union_src = (
         f"WITH mv_base AS ("
         f"  SELECT m.definition_id, m.metric_view_name, m.source_table, m.source_questions,"
-        f"    CONCAT(COALESCE(m.deployed_catalog, '{CATALOG}'), '.', COALESCE(m.deployed_schema, '{SCHEMA}'), '.', m.metric_view_name) AS mv_fqn,"
+        f"    CONCAT(COALESCE(m.deployed_catalog, '{out_catalog()}'), '.', COALESCE(m.deployed_schema, '{out_schema()}'), '.', m.metric_view_name) AS mv_fqn,"
         f"    FROM_JSON(m.json_definition, 'STRUCT<comment:STRING>').comment AS mv_comment,"
         f"    FROM_JSON(m.json_definition, 'STRUCT<filter:STRING>').filter AS mv_filter,"
         f"    CONCAT_WS('\\n', TRANSFORM("
@@ -16118,7 +16389,7 @@ def _mv_sync_worker(task_id: str):
         counts = {r["doc_type"]: int(r["cnt"]) for r in rows} if rows else {}
 
         # Trigger VS index sync (needs user's OBO token for permission)
-        vs_index_name = f"{CATALOG}.{SCHEMA}.{VS_INDEX_SUFFIX}"
+        vs_index_name = f"{out_catalog()}.{out_schema()}.{VS_INDEX_SUFFIX}"
         try:
             ws = _get_effective_client()
             ws.vector_search_indexes.sync_index(index_name=vs_index_name)
@@ -16652,7 +16923,7 @@ def governance_summary():
             SELECT c.schema, c.classification_type,
                    COUNT(*) AS column_count,
                    COUNT(DISTINCT c.table_name) AS table_count
-            FROM {CATALOG}.{SCHEMA}.column_knowledge_base c
+            FROM {out_catalog()}.{out_schema()}.column_knowledge_base c
             WHERE c.classification_type IS NOT NULL
             GROUP BY c.schema, c.classification_type
             ORDER BY c.schema, c.classification_type
@@ -16670,15 +16941,15 @@ def governance_gaps():
             SELECT cs.table_name, cs.column_name, cs.pattern_detected,
                    cs.distinct_count, cs.null_rate,
                    ck.classification, ck.classification_type
-            FROM {CATALOG}.{SCHEMA}.column_profiling_stats cs
+            FROM {out_catalog()}.{out_schema()}.column_profiling_stats cs
             INNER JOIN (
                 SELECT snapshot_id, table_name FROM (
                     SELECT snapshot_id, table_name,
                            ROW_NUMBER() OVER (PARTITION BY table_name ORDER BY snapshot_time DESC) rn
-                    FROM {CATALOG}.{SCHEMA}.profiling_snapshots
+                    FROM {out_catalog()}.{out_schema()}.profiling_snapshots
                 ) WHERE rn = 1
             ) latest ON cs.snapshot_id = latest.snapshot_id AND cs.table_name = latest.table_name
-            LEFT JOIN {CATALOG}.{SCHEMA}.column_knowledge_base ck
+            LEFT JOIN {out_catalog()}.{out_schema()}.column_knowledge_base ck
               ON cs.table_name = ck.table_name AND cs.column_name = ck.column_name
             WHERE cs.pattern_detected IN ('email', 'phone', 'ssn', 'uuid', 'ip_address', 'credit_card')
               AND (ck.classification IS NULL OR ck.classification = 'none' OR ck.classification = '')
@@ -16697,8 +16968,8 @@ def governance_masking():
         rows = execute_sql(f"""
             SELECT ck.table_name, ck.column_name, ck.classification, ck.classification_type,
                    em.column_mask_policies
-            FROM {CATALOG}.{SCHEMA}.column_knowledge_base ck
-            LEFT JOIN {CATALOG}.{SCHEMA}.extended_table_metadata em
+            FROM {out_catalog()}.{out_schema()}.column_knowledge_base ck
+            LEFT JOIN {out_catalog()}.{out_schema()}.extended_table_metadata em
               ON ck.table_name = em.table_name
             WHERE ck.classification_type IN ('pii', 'phi', 'pci')
             ORDER BY ck.classification_type DESC, ck.table_name
@@ -16717,8 +16988,8 @@ def governance_lineage(table: str = ""):
         rows = execute_sql(f"""
             SELECT DISTINCT ck.table_name, ck.classification_type,
                    em.upstream_tables, em.downstream_tables
-            FROM {CATALOG}.{SCHEMA}.column_knowledge_base ck
-            INNER JOIN {CATALOG}.{SCHEMA}.extended_table_metadata em
+            FROM {out_catalog()}.{out_schema()}.column_knowledge_base ck
+            INNER JOIN {out_catalog()}.{out_schema()}.extended_table_metadata em
               ON ck.table_name = em.table_name
             WHERE ck.classification_type IN ('pii', 'phi', 'pci') {where}
             LIMIT 100
@@ -17290,7 +17561,7 @@ def browse_volume(path: str = None):
     picker. Uses the EFFECTIVE client (the logged-in user under OBO, else the app service
     principal), so only locations that identity can read are visible. Defaults to this
     deployment's catalog.schema (which lists its volumes)."""
-    p = (path or "").strip() or f"/Volumes/{CATALOG}/{SCHEMA}"
+    p = (path or "").strip() or f"/Volumes/{out_catalog()}/{out_schema()}"
     if not p.startswith("/Volumes/"):
         raise HTTPException(400, detail="path must start with /Volumes/")
     try:
@@ -17921,6 +18192,313 @@ def _validate_identifier(value: str, field: str):
         raise HTTPException(400, detail=f"{field} must be a single name without a dot (got '{value}').")
 
 
+# ---- Deployments -----------------------------------------------------------
+# A Deployment pairs a source-table scope, an ontology bundle (or 'none'), a domain taxonomy
+# and an output schema it owns. The registry and run records are HOME control-plane tables:
+# always addressed through _home_fq (never the contextual fq()), and jobs never read them.
+
+_DEP_TABLE = "dbxmetagen_deployments"
+_DEP_RUNS_TABLE = "dbxmetagen_deployment_runs"
+# Jobs that can't target a non-home output schema yet (fixed destinations).
+_HOME_ONLY_JOB_KEYWORDS = ("sync_graph_lakebase",)
+
+
+def _home_fq(table: str) -> str:
+    """Home control-plane table FQN (independent of any per-request output schema)."""
+    return f"{CATALOG}.{SCHEMA}.{table}"
+
+
+class DeploymentRequest(BaseModel):
+    deployment_id: str = ""          # blank = create
+    name: str
+    table_patterns: list[str]
+    ontology_bundle: str = ""
+    domain_config: str = ""
+    output_catalog: str = ""         # both blank = home
+    output_schema: str = ""
+    is_default: bool = False
+
+
+_DEP_TABLES_READY = False
+
+
+def _ensure_deployment_tables():
+    global _DEP_TABLES_READY
+    if _DEP_TABLES_READY:
+        return
+    _ensure_deployment_tables_sql()
+    _DEP_TABLES_READY = True
+
+
+def _ensure_deployment_tables_sql():
+    execute_sql(f"""
+        CREATE TABLE IF NOT EXISTS {_home_fq(_DEP_TABLE)} (
+            deployment_id   STRING NOT NULL,
+            name            STRING NOT NULL,
+            revision        INT,
+            table_patterns  ARRAY<STRING>,
+            ontology_bundle STRING,
+            domain_config   STRING,
+            output_catalog  STRING,
+            output_schema   STRING,
+            is_default      BOOLEAN,
+            active          BOOLEAN,
+            created_by      STRING,
+            updated_at      TIMESTAMP
+        ) USING DELTA
+    """, timeout=30)
+    execute_sql(f"""
+        CREATE TABLE IF NOT EXISTS {_home_fq(_DEP_RUNS_TABLE)} (
+            run_id          BIGINT,
+            job_id          BIGINT,
+            deployment_id   STRING,
+            revision        INT,
+            table_names     ARRAY<STRING>,
+            ontology_bundle STRING,
+            domain_config   STRING,
+            output_catalog  STRING,
+            output_schema   STRING,
+            launched_by     STRING,
+            launched_at     TIMESTAMP
+        ) USING DELTA
+    """, timeout=30)
+
+
+def _row_to_deployment(r: dict):
+    from dbxmetagen.deployments import Deployment
+    pats = r.get("table_patterns") or []
+    if isinstance(pats, str):
+        try:
+            pats = json.loads(pats)
+        except Exception:
+            pats = [p.strip() for p in pats.strip("[]").split(",") if p.strip()]
+    def _b(v):
+        return str(v).lower() == "true" if not isinstance(v, bool) else v
+    return Deployment(
+        deployment_id=r["deployment_id"], name=r.get("name") or "", table_patterns=list(pats),
+        ontology_bundle=r.get("ontology_bundle") or "", domain_config=r.get("domain_config") or "",
+        output_catalog=r.get("output_catalog") or None, output_schema=r.get("output_schema") or None,
+        is_default=_b(r.get("is_default")), active=_b(r.get("active", True)),
+        revision=int(r.get("revision") or 1),
+    )
+
+
+def _load_deployments(active_only: bool = True, create_if_missing: bool = True) -> list:
+    """Registry rows. Reads from the request path pass create_if_missing=False so a plain
+    page load never runs CREATE TABLE on home (only saving a Deployment does)."""
+    if create_if_missing:
+        _ensure_deployment_tables()
+    where = "WHERE active = TRUE" if active_only else ""
+    rows = execute_sql(
+        f"SELECT deployment_id, name, revision, to_json(table_patterns) AS table_patterns, "
+        f"ontology_bundle, domain_config, output_catalog, output_schema, is_default, active, "
+        f"created_by, updated_at FROM {_home_fq(_DEP_TABLE)} {where} ORDER BY name",
+        timeout=30,
+    )
+    return [_row_to_deployment(r) for r in rows]
+
+
+def _schema_ontology_bundles(catalog: str, schema: str) -> set:
+    """Effective bundle keys of auto-discovered entities already in an output schema."""
+    from dbxmetagen.deployments import effective_bundle_key
+    if not (_SAFE_IDENT_RE.match(catalog or "") and _SAFE_IDENT_RE.match(schema or "")):
+        return set()
+    try:
+        rows = execute_sql(
+            f"SELECT DISTINCT ontology_bundle FROM `{catalog}`.`{schema}`.ontology_entities "
+            f"WHERE COALESCE(auto_discovered, TRUE) = TRUE",
+            timeout=30,
+        )
+    except Exception:
+        return set()   # no ontology tables yet
+    return {effective_bundle_key(r.get("ontology_bundle")) for r in rows}
+
+
+def _known_bundle_keys() -> set:
+    try:
+        return {b["key"].lower() for b in get_ontology_bundles() if b.get("key")}
+    except Exception:
+        return set()
+
+
+def _resolve_deployment_tables(patterns: list) -> list:
+    from dbxmetagen.deployments import resolve_tables_sql
+    tables: list = []
+    for _cat, sql in resolve_tables_sql(patterns).items():
+        try:
+            tables += [r["fq"] for r in execute_sql(sql, timeout=60)]
+        except Exception as e:
+            logger.info("Could not resolve tables in %s: %s", _cat, e)
+    return sorted(set(tables))
+
+
+def _deployment_from_request(req: DeploymentRequest, revision: int = 1):
+    from dbxmetagen.deployments import Deployment
+    return Deployment(
+        deployment_id=req.deployment_id or str(_uuid.uuid4()), name=req.name.strip(),
+        table_patterns=[p.strip() for p in req.table_patterns if p and p.strip()],
+        ontology_bundle=(req.ontology_bundle or "").strip(), domain_config=(req.domain_config or "").strip(),
+        output_catalog=(req.output_catalog or "").strip() or None,
+        output_schema=(req.output_schema or "").strip() or None,
+        is_default=bool(req.is_default), revision=revision,
+    )
+
+
+@app.get("/api/deployments")
+def list_deployments():
+    try:
+        rows = _load_deployments(create_if_missing=False)
+    except Exception as e:
+        if _is_missing_table_error(e):
+            return []   # no registry yet: nothing to list, and don't create it on a read
+        raise
+    return [
+        {**d.__dict__, "output_fq": d.output_fq(CATALOG, SCHEMA),
+         "is_home": d.output_fq(CATALOG, SCHEMA) == f"{CATALOG}.{SCHEMA}".lower()}
+        for d in rows
+    ]
+
+
+@app.post("/api/deployments")
+def upsert_deployment(req: DeploymentRequest):
+    """Create or edit a Deployment. All validation runs server-side (deployments.py)."""
+    from dbxmetagen.deployments import validate_deployment
+    active = _load_deployments()
+    previous = next((d for d in active if d.deployment_id == req.deployment_id), None) if req.deployment_id else None
+    if req.deployment_id and previous is None:
+        raise HTTPException(404, detail="Deployment not found (or inactive)")
+    cand = _deployment_from_request(req, revision=(previous.revision + 1) if previous else 1)
+    out_cat = cand.output_catalog or CATALOG
+    out_sch = cand.output_schema or SCHEMA
+    errors = validate_deployment(
+        cand, active, CATALOG, SCHEMA,
+        schema_bundles=_schema_ontology_bundles(out_cat, out_sch),
+        previous=previous, known_bundles=_known_bundle_keys(),
+    )
+    warnings = []
+    if not errors and not _resolve_deployment_tables(cand.table_patterns):
+        warnings.append("The table patterns match no tables right now; launches will be refused until they do.")
+    if errors:
+        raise HTTPException(400, detail={"errors": errors})
+    from datetime import datetime as _dt
+    now = _dt.utcnow().isoformat()
+    P = StatementParameterListItem
+    params = [
+        P(name="id", value=cand.deployment_id), P(name="name", value=cand.name),
+        P(name="rev", value=str(cand.revision)), P(name="pats", value=json.dumps(cand.table_patterns)),
+        P(name="bundle", value=cand.ontology_bundle), P(name="domain", value=cand.domain_config),
+        P(name="ocat", value=cand.output_catalog or ""), P(name="osch", value=cand.output_schema or ""),
+        P(name="dflt", value="true" if cand.is_default else "false"),
+        P(name="who", value=_auth_identity_label()), P(name="now", value=now),
+    ]
+    execute_sql(f"""
+        MERGE INTO {_home_fq(_DEP_TABLE)} AS tgt
+        USING (SELECT :id AS deployment_id) AS src ON tgt.deployment_id = src.deployment_id
+        WHEN MATCHED THEN UPDATE SET
+            name = :name, revision = CAST(:rev AS INT), table_patterns = from_json(:pats, 'ARRAY<STRING>'),
+            ontology_bundle = :bundle, domain_config = :domain,
+            output_catalog = NULLIF(:ocat, ''), output_schema = NULLIF(:osch, ''),
+            is_default = CAST(:dflt AS BOOLEAN), active = TRUE, updated_at = CAST(:now AS TIMESTAMP)
+        WHEN NOT MATCHED THEN INSERT (deployment_id, name, revision, table_patterns, ontology_bundle,
+            domain_config, output_catalog, output_schema, is_default, active, created_by, updated_at)
+        VALUES (:id, :name, CAST(:rev AS INT), from_json(:pats, 'ARRAY<STRING>'), :bundle, :domain,
+            NULLIF(:ocat, ''), NULLIF(:osch, ''), CAST(:dflt AS BOOLEAN), TRUE, :who, CAST(:now AS TIMESTAMP))
+    """, timeout=30, parameters=params)
+    # Best-effort guard against a concurrent conflicting save: re-validate against the stored
+    # set and roll this row back if it now conflicts (registry edits are rare admin actions).
+    others = [d for d in _load_deployments() if d.deployment_id != cand.deployment_id]
+    late = [e for e in validate_deployment(cand, others, CATALOG, SCHEMA)
+            if "already" in e or "overlap" in e or "default" in e.lower()]
+    if late:
+        if previous is None:
+            execute_sql(f"UPDATE {_home_fq(_DEP_TABLE)} SET active = FALSE WHERE deployment_id = :id",
+                        timeout=30, parameters=[P(name="id", value=cand.deployment_id)])
+        raise HTTPException(409, detail={"errors": late})
+    _invalidate_registry_cache()
+    return {"deployment_id": cand.deployment_id, "revision": cand.revision, "warnings": warnings}
+
+
+@app.delete("/api/deployments/{deployment_id}")
+def deactivate_deployment(deployment_id: str):
+    if not _SAFE_IDENT_RE.match(deployment_id):
+        raise HTTPException(400, detail="Invalid deployment_id")
+    _ensure_deployment_tables()
+    execute_sql(
+        f"UPDATE {_home_fq(_DEP_TABLE)} SET active = FALSE, updated_at = current_timestamp() "
+        f"WHERE deployment_id = :id",
+        timeout=30, parameters=[StatementParameterListItem(name="id", value=deployment_id)],
+    )
+    _invalidate_registry_cache()
+    return {"deactivated": True, "deployment_id": deployment_id}
+
+
+@app.get("/api/deployments/{deployment_id}/preview")
+def preview_deployment(deployment_id: str):
+    """What a launch would use right now (resolved tables, bundle, output target)."""
+    d = next((x for x in _load_deployments() if x.deployment_id == deployment_id), None)
+    if d is None:
+        raise HTTPException(404, detail="Deployment not found (or inactive)")
+    tables = _resolve_deployment_tables(d.table_patterns)
+    return {"deployment_id": d.deployment_id, "revision": d.revision, "tables": tables,
+            "ontology_bundle": d.ontology_bundle, "domain_config": d.domain_config,
+            "output_fq": d.output_fq(CATALOG, SCHEMA)}
+
+
+_GENIE_BUNDLE_CACHE: dict = {}
+
+
+def _genie_bundle_for(catalog: str, schema: str):
+    """Ontology bundle of the active Deployment that owns catalog.schema, or None (the
+    assembler then falls back to env ONTOLOGY_BUNDLE, then 'general'). Cached for 60s."""
+    import time as _t
+    key = f"{catalog}.{schema}".lower()
+    hit = _GENIE_BUNDLE_CACHE.get(key)
+    if hit and _t.time() - hit[0] < 60:
+        return hit[1]
+    bundle = None
+    try:
+        for d in _registry_snapshot():
+            if d.output_fq(CATALOG, SCHEMA) == key:
+                bundle = d.ontology_bundle or None
+                break
+    except Exception as e:
+        logger.info("Deployment lookup for Genie failed: %s", e)
+    _GENIE_BUNDLE_CACHE[key] = (_t.time(), bundle)
+    return bundle
+
+
+def _deployment_snapshot(deployment_id: str):
+    from dbxmetagen.deployments import build_snapshot
+    d = next((x for x in _load_deployments() if x.deployment_id == deployment_id), None)
+    if d is None:
+        raise HTTPException(404, detail="Deployment not found (or inactive)")
+    try:
+        return build_snapshot(d, _resolve_deployment_tables(d.table_patterns), CATALOG, SCHEMA)
+    except ValueError as e:
+        raise HTTPException(400, detail=str(e))
+
+
+def _record_deployment_run(run_id, job_id, snap) -> None:
+    from datetime import datetime as _dt
+    P = StatementParameterListItem
+    try:
+        execute_sql(f"""
+            INSERT INTO {_home_fq(_DEP_RUNS_TABLE)} VALUES (
+                CAST(:run AS BIGINT), CAST(:job AS BIGINT), :id, CAST(:rev AS INT),
+                from_json(:tables, 'ARRAY<STRING>'), :bundle, :domain, :ocat, :osch, :who,
+                CAST(:now AS TIMESTAMP))
+        """, timeout=30, parameters=[
+            P(name="run", value=str(run_id)), P(name="job", value=str(job_id)),
+            P(name="id", value=snap.deployment_id), P(name="rev", value=str(snap.revision)),
+            P(name="tables", value=json.dumps(snap.table_names)), P(name="bundle", value=snap.ontology_bundle),
+            P(name="domain", value=snap.domain_config), P(name="ocat", value=snap.output_catalog),
+            P(name="osch", value=snap.output_schema), P(name="who", value=_auth_identity_label()),
+            P(name="now", value=_dt.utcnow().isoformat()),
+        ])
+    except Exception as e:
+        logger.warning("Could not record deployment run %s: %s", run_id, e)
+
+
 # ---- Acronyms --------------------------------------------------------------
 
 @app.get("/api/customer-acronyms")
@@ -18009,14 +18587,18 @@ def upload_customer_acronyms(file: UploadFile = File(None),
                              volume_path: str = Form(None)):
     """Ingest acronyms from .xlsx/.csv/.json/.yaml (uploaded or a UC Volume path). Tolerant
     column mapping (Abbreviation/Current Abbreviation/Acronym; Expansion/Stands For/Meaning;
-    Notes/What does it do?/Type of Entity). scope defaults to this app's catalog or schema per
-    scope_type."""
+    Notes/What does it do?/Type of Entity). scope is required: it names the SOURCE catalog or
+    schema the acronyms apply to (a default to the app's own schema would match nothing)."""
     _ensure_customer_acronyms_table()
     raw, filename = _resolve_ingest_source(file, volume_path)
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     if scope_type not in _ACRO_SCOPE_TYPES:
         raise HTTPException(400, detail=f"scope_type must be one of {_ACRO_SCOPE_TYPES}")
-    eff_scope = (scope or "").strip() or (CATALOG if scope_type == "catalog" else f"{CATALOG}.{SCHEMA}")
+    eff_scope = (scope or "").strip()
+    if not eff_scope:
+        raise HTTPException(400, detail=(
+            f"scope is required: the source {scope_type} these acronyms apply to "
+            f"({'catalog' if scope_type == 'catalog' else 'catalog.schema'})."))
     _validate_acro_scope(eff_scope, scope_type)
     rows = _parse_structured_rows(raw, ext)
     _require_columns(rows, [_ACRO_ABBR_COLS, _ACRO_EXP_COLS], "acronyms")
@@ -18120,13 +18702,15 @@ def upload_customer_overrides(file: UploadFile = File(None),
                               volume_path: str = Form(None)):
     """Ingest column descriptions from .xlsx/.csv/.json/.yaml (uploaded or a UC Volume path) as
     verbatim comment overrides. Tolerant column mapping (Table/Table_Name; Column/Column_Name;
-    Comment/Description). catalog/schema default to this app's; per-row Table_Name wins over the
-    form default (blank = schema-wide)."""
+    Comment/Description). catalog/schema are required (the SOURCE schema the descriptions apply
+    to); per-row Table_Name wins over the form default (blank = schema-wide)."""
     _ensure_customer_overrides_table()
     raw, filename = _resolve_ingest_source(file, volume_path)
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    cat = (catalog_name or "").strip() or CATALOG
-    sch = (schema_name or "").strip() or SCHEMA
+    cat = (catalog_name or "").strip()
+    sch = (schema_name or "").strip()
+    if not cat or not sch:
+        raise HTTPException(400, detail="catalog_name and schema_name are required: the source schema these descriptions apply to.")
     _validate_identifier(cat, "catalog")
     _validate_identifier(sch, "schema")
     rows = _parse_structured_rows(raw, ext)

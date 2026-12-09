@@ -1,3 +1,4 @@
+import { apiFetch } from '../deployment'
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { ErrorBanner } from '../App'
 import { PageHeader } from './ui'
@@ -9,7 +10,7 @@ function uuid() { return crypto.randomUUID?.() || Math.random().toString(36).sli
 // Single source of the /live round-trip so callers don't each hand-roll it.
 async function fetchLiveSpace(spaceId) {
   try {
-    const r = await fetch(`/api/genie/spaces/${spaceId}/live`)
+    const r = await apiFetch(`/api/genie/spaces/${spaceId}/live`)
     if (!r.ok) return null
     const d = await r.json()
     return d.serialized_space || {}
@@ -58,7 +59,7 @@ function AIAssistButton({ section, tableIds, existingItems, onResult }) {
   const run = async () => {
     setLoading(true); setErrorMsg(null)
     try {
-      const res = await fetch('/api/genie/update-assist', {
+      const res = await apiFetch('/api/genie/update-assist', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ section, table_identifiers: tableIds, existing_items: existingItems, user_prompt: prompt }),
       })
@@ -130,7 +131,7 @@ function SqlTestButton({ sql }) {
     if (!sql?.trim()) return
     setState('loading'); setError(null)
     try {
-      const res = await fetch('/api/genie/validate-sql', {
+      const res = await apiFetch('/api/genie/validate-sql', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sql }),
       })
@@ -164,7 +165,7 @@ function TestAllSqlButton({ sqls }) {
     if (!sqls?.length) return
     setState('loading')
     const results = await Promise.all(sqls.map(sql =>
-      fetch('/api/genie/validate-sql', {
+      apiFetch('/api/genie/validate-sql', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sql }),
       }).then(r => r.json()).catch(() => ({ valid: false, error: 'Request failed' }))
@@ -276,7 +277,7 @@ function TableDescButtons({ identifier, currentDesc, onDescription }) {
     if (!identifier) return
     setEnriching(true); setErrorMsg(null)
     try {
-      const res = await fetch('/api/genie/enrich-description', {
+      const res = await apiFetch('/api/genie/enrich-description', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ table_identifier: identifier, existing_description: currentDesc || null }),
       })
@@ -291,7 +292,7 @@ function TableDescButtons({ identifier, currentDesc, onDescription }) {
     if (!identifier) return
     setPulling(true); setErrorMsg(null)
     try {
-      const res = await fetch(`/api/genie/uc-comment?table_identifier=${encodeURIComponent(identifier)}`)
+      const res = await apiFetch(`/api/genie/uc-comment?table_identifier=${encodeURIComponent(identifier)}`)
       if (!res.ok) { const b = await res.json().catch(() => ({})); setErrorMsg(b.detail || 'Could not fetch comment from Unity Catalog'); return }
       const data = await res.json()
       onDescription(data.comment || '')
@@ -328,7 +329,7 @@ function TableColumns({ identifier, columns, onColumns }) {
     if (!identifier) return
     setLoading(true); setErrorMsg(null)
     try {
-      const res = await fetch(`/api/genie/table-columns?table_identifier=${encodeURIComponent(identifier)}`)
+      const res = await apiFetch(`/api/genie/table-columns?table_identifier=${encodeURIComponent(identifier)}`)
       if (!res.ok) { const b = await res.json().catch(() => ({})); setErrorMsg(b.detail || 'Failed to load columns'); return }
       const data = await res.json()
       onColumns((data.columns || []).map(c => ({ name: c.column_name, type: c.data_type || '', desc: c.comment || '' })))
@@ -501,7 +502,7 @@ function VersionHistory({ spaceId, onRestore, onClose }) {
   const [loadingVer, setLoadingVer] = useState(false)
 
   useEffect(() => {
-    fetch(`/api/genie/spaces/${spaceId}/versions`)
+    apiFetch(`/api/genie/spaces/${spaceId}/versions`)
       .then(r => r.json())
       .then(d => setVersions(d.versions || []))
       .catch(() => {})
@@ -511,7 +512,7 @@ function VersionHistory({ spaceId, onRestore, onClose }) {
   const loadVersion = async (ver) => {
     setSelectedVer(ver); setLoadingVer(true)
     try {
-      const res = await fetch(`/api/genie/spaces/${spaceId}/versions/${ver}`)
+      const res = await apiFetch(`/api/genie/spaces/${spaceId}/versions/${ver}`)
       const data = await res.json()
       setSelectedData(data)
     } catch { setSelectedData(null) }
@@ -906,7 +907,7 @@ export default function GenieUpdater({ spaceId, onBack }) {
     if (!spaceId) return
     setLoading(true); setError(null); setParseInfo(null)
     setLoadedBaseline(null)
-    fetch(`/api/genie/spaces/${spaceId}/definition`)
+    apiFetch(`/api/genie/spaces/${spaceId}/definition`)
       .then(r => r.ok ? r.json() : r.json().then(b => Promise.reject(b.detail || `Error ${r.status}`)))
       .then(data => {
         setTracked(data.tracked)
@@ -937,7 +938,7 @@ export default function GenieUpdater({ spaceId, onBack }) {
     if (ids.length === 0) return
     const newMap = {}
     Promise.all(ids.map(id =>
-      fetch(`/api/genie/table-columns?table_identifier=${encodeURIComponent(id)}`)
+      apiFetch(`/api/genie/table-columns?table_identifier=${encodeURIComponent(id)}`)
         .then(r => r.ok ? r.json() : { columns: [] })
         .then(d => { newMap[id] = (d.columns || []).map(c => ({ name: c.column_name, type: c.data_type || '' })) })
         .catch(() => {})
@@ -974,7 +975,7 @@ export default function GenieUpdater({ spaceId, onBack }) {
   useEffect(() => {
     if (healthTimer.current) clearTimeout(healthTimer.current)
     healthTimer.current = setTimeout(() => {
-      fetch('/api/genie/health-check', {
+      apiFetch('/api/genie/health-check', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ serialized_space: assembledSpace }),
       }).then(r => r.ok ? r.json() : null).then(d => { if (d) setHealth(d) }).catch(() => {})
@@ -1014,7 +1015,7 @@ export default function GenieUpdater({ spaceId, onBack }) {
   const runDryRun = async () => {
     setDryRunning(true); setDryRunResults(null)
     try {
-      const res = await fetch('/api/genie/dry-run', {
+      const res = await apiFetch('/api/genie/dry-run', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ serialized_space: assemble(), table_identifiers: tableIds }),
       })
@@ -1031,7 +1032,7 @@ export default function GenieUpdater({ spaceId, onBack }) {
   const runAnalysis = async () => {
     setAnalyzing(true); setAnalysisSuggestions(null); setQuestionVerdicts(null)
     try {
-      const res = await fetch('/api/genie/analyze', {
+      const res = await apiFetch('/api/genie/analyze', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ serialized_space: assemble(), table_identifiers: tableIds }),
       })
@@ -1053,7 +1054,7 @@ export default function GenieUpdater({ spaceId, onBack }) {
     try {
       const body = { serialized_space: assemble(), table_identifiers: tableIds }
       if (Array.isArray(selectedIndices)) body.selected_suggestions = selectedIndices
-      const res = await fetch('/api/genie/improve', {
+      const res = await apiFetch('/api/genie/improve', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       })
@@ -1062,7 +1063,7 @@ export default function GenieUpdater({ spaceId, onBack }) {
       let missCount = 0
       improvePollRef.current = setInterval(async () => {
         try {
-          const pr = await fetch(`/api/genie/tasks/${task_id}`)
+          const pr = await apiFetch(`/api/genie/tasks/${task_id}`)
           if (!pr.ok) { missCount++; if (missCount >= 3) { clearInterval(improvePollRef.current); setError('Task lost'); setImproving(false) }; return }
           missCount = 0
           const data = await pr.json()
@@ -1115,7 +1116,7 @@ export default function GenieUpdater({ spaceId, onBack }) {
       const payload = rawJsonEditing ? JSON.parse(rawJsonText) : assemble()
       const body = { title: title.trim(), description: description || undefined, serialized_space: payload }
       if (!asNew) body.space_id = spaceId
-      const res = await fetch('/api/genie/create', {
+      const res = await apiFetch('/api/genie/create', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       })

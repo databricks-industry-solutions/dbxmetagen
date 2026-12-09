@@ -15,7 +15,9 @@ import queue
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+from concurrent.futures import TimeoutError as FuturesTimeout
+# Context-carrying pool: workers see the request's Deployment (output schema) and OBO token.
+from exec_context import ContextThreadPoolExecutor as ThreadPoolExecutor, bind as _bind_ctx
 from contextlib import nullcontext
 from typing import Dict, List, Optional
 
@@ -32,6 +34,14 @@ from agent.graph_skill import GRAPH_SCHEMA_CONTEXT
 from agent.guardrails import SAFETY_PROMPT_BLOCK, EvidenceBudget, sanitize_output
 from agent.intent import classify_and_contextualize
 from agent.tracing import trace, ensure_mlflow_context, get_mlflow, maybe_span, tag_trace
+from exec_context import current_output as _current_output
+
+def out_catalog() -> str:
+    return _current_output()[0]
+
+def out_schema() -> str:
+    return _current_output()[1]
+
 
 logger = logging.getLogger(__name__)
 
@@ -359,7 +369,7 @@ def _build_relevance_sql(table_names: list[str]) -> str:
     return (
         f"SELECT src_table, src_column, dst_table, dst_column, "
         f"final_confidence, join_rate, pk_uniqueness, ri_score, ai_reasoning "
-        f"FROM {CATALOG}.{SCHEMA}.fk_predictions "
+        f"FROM {out_catalog()}.{out_schema()}.fk_predictions "
         f"WHERE src_table IN ({tn_list}) OR dst_table IN ({tn_list}) "
         f"ORDER BY final_confidence DESC LIMIT 10"
     )
@@ -385,17 +395,17 @@ def _build_baseline_queries(query: str) -> list[str]:
         )
         queries.append(
             f"SELECT table_name, domain, subdomain, comment, has_pii, has_phi, row_count "
-            f"FROM {CATALOG}.{SCHEMA}.table_knowledge_base "
+            f"FROM {out_catalog()}.{out_schema()}.table_knowledge_base "
             f"WHERE {like_clauses} LIMIT 20"
         )
         queries.append(
             f"SELECT table_name, column_name, comment, data_type, classification "
-            f"FROM {CATALOG}.{SCHEMA}.column_knowledge_base "
+            f"FROM {out_catalog()}.{out_schema()}.column_knowledge_base "
             f"WHERE {like_clauses} LIMIT 30"
         )
     else:
         queries.append(
-            f"SELECT table_name, domain, comment FROM {CATALOG}.{SCHEMA}.table_knowledge_base LIMIT 20"
+            f"SELECT table_name, domain, comment FROM {out_catalog()}.{out_schema()}.table_knowledge_base LIMIT 20"
         )
     return queries
 
@@ -479,7 +489,7 @@ def _fetch_table_schemas(table_names: list[str]) -> str:
 
     col_sql = (
         f"SELECT table_name, column_name, data_type, comment "
-        f"FROM {CATALOG}.{SCHEMA}.column_knowledge_base "
+        f"FROM {out_catalog()}.{out_schema()}.column_knowledge_base "
         f"WHERE table_name IN ({tn_list}) "
         f"ORDER BY table_name, column_name LIMIT 200"
     )
@@ -505,7 +515,7 @@ def _fetch_table_schemas(table_names: list[str]) -> str:
     # Table descriptions -- helps the SQL writer understand dimension vs fact tables
     tbl_sql = (
         f"SELECT table_name, comment "
-        f"FROM {CATALOG}.{SCHEMA}.table_knowledge_base "
+        f"FROM {out_catalog()}.{out_schema()}.table_knowledge_base "
         f"WHERE table_name IN ({tn_list}) LIMIT 10"
     )
     tbl_tr = _safe_tool_call(execute_metadata_sql, {"query": tbl_sql}, TOOL_TIMEOUT,
@@ -522,7 +532,7 @@ def _fetch_table_schemas(table_names: list[str]) -> str:
     # FK predictions -- gives the SQL writer join paths
     fk_sql = (
         f"SELECT src_table, src_column, dst_table, dst_column, final_confidence "
-        f"FROM {CATALOG}.{SCHEMA}.fk_predictions "
+        f"FROM {out_catalog()}.{out_schema()}.fk_predictions "
         f"WHERE (src_table IN ({tn_list}) OR dst_table IN ({tn_list})) "
         f"AND final_confidence >= 0.5 "
         f"ORDER BY final_confidence DESC LIMIT 10"
@@ -573,7 +583,7 @@ def _pick_profiling_columns(table_names: list[str]) -> list[tuple[str, list[str]
     tn_list = ", ".join(f"'{_sql_escape(t)}'" for t in table_names[:3])
     sql = (
         f"SELECT table_name, column_name, data_type, comment "
-        f"FROM {CATALOG}.{SCHEMA}.column_knowledge_base "
+        f"FROM {out_catalog()}.{out_schema()}.column_knowledge_base "
         f"WHERE table_name IN ({tn_list}) "
         f"AND (LOWER(data_type) IN ('boolean', 'string', 'int', 'integer', 'smallint', 'tinyint') "
         f"     OR LOWER(column_name) LIKE '%flag%' OR LOWER(column_name) LIKE '%status%' "
@@ -968,7 +978,7 @@ _ontology_edge_cache: dict[str, set[str]] = {}
 
 def _discover_ontology_edge_types() -> set[str]:
     """Query graph_edges for dynamic ontology-sourced edge types not in the builtin set."""
-    cache_key = f"{CATALOG}.{SCHEMA}"
+    cache_key = f"{out_catalog()}.{out_schema()}"
     if cache_key in _ontology_edge_cache:
         return _ontology_edge_cache[cache_key]
     try:
@@ -984,8 +994,8 @@ def _discover_ontology_edge_types() -> set[str]:
                         len(discovered), sorted(discovered)[:10])
         return discovered
     except Exception as e:
+        # Not cached: a transient failure must not disable discovery for this output until restart.
         logger.debug("[deep_analysis] Could not discover ontology edge types: %s", e)
-        _ontology_edge_cache[cache_key] = set()
         return set()
 
 
@@ -1093,9 +1103,9 @@ def _sparql_ontology_query(table_names: List[str]) -> Optional[str]:
         return None
 
     ttl_candidates = [
-        f"/Volumes/{CATALOG}/{SCHEMA}/generated_metadata/ontology_output.ttl",
+        f"/Volumes/{out_catalog()}/{out_schema()}/generated_metadata/ontology_output.ttl",
         os.path.join(os.path.dirname(__file__), "..", "ontology_output.ttl"),
-        f"/tmp/dbxmetagen_ontology_{SCHEMA}.ttl",
+        f"/tmp/dbxmetagen_ontology_{out_schema()}.ttl",
     ]
     ttl_path = None
     for p in ttl_candidates:
@@ -1110,7 +1120,7 @@ def _sparql_ontology_query(table_names: List[str]) -> Optional[str]:
     if store.triple_count == 0:
         return None
 
-    uc_base = f"https://databricks.com/unitycatalog/{CATALOG}/{SCHEMA}/"
+    uc_base = f"https://databricks.com/unitycatalog/{out_catalog()}/{out_schema()}/"
     results = []
     for tbl in table_names[:5]:
         related = store.get_related_tables(f"{uc_base}{tbl}")
@@ -1127,7 +1137,7 @@ def _build_discovery_sql() -> str:
     return (
         f"SELECT entity_type, entity_name, source_tables, confidence, entity_role, "
         f"description, entity_uri, source_ontology "
-        f"FROM {CATALOG}.{SCHEMA}.ontology_entities "
+        f"FROM {out_catalog()}.{out_schema()}.ontology_entities "
         f"ORDER BY entity_type, confidence DESC LIMIT 100"
     )
 
@@ -1137,7 +1147,7 @@ def _build_graph_entity_sql() -> str:
     return (
         f"SELECT n.id, n.ontology_type, n.display_name, n.short_description, "
         f"n.quality_score, n.status "
-        f"FROM {CATALOG}.{SCHEMA}.graph_nodes n "
+        f"FROM {out_catalog()}.{out_schema()}.graph_nodes n "
         f"WHERE n.node_type = 'entity' AND n.source_system = 'ontology' "
         f"ORDER BY n.ontology_type, n.quality_score DESC LIMIT 100"
     )
@@ -1148,8 +1158,8 @@ def _build_entity_edge_sql() -> str:
     return (
         f"SELECT e.src AS table_name, e.dst AS entity_id, e.edge_type, e.weight, "
         f"n.ontology_type AS entity_type, n.display_name AS entity_name "
-        f"FROM {CATALOG}.{SCHEMA}.graph_edges e "
-        f"JOIN {CATALOG}.{SCHEMA}.graph_nodes n ON e.dst = n.id "
+        f"FROM {out_catalog()}.{out_schema()}.graph_edges e "
+        f"JOIN {out_catalog()}.{out_schema()}.graph_nodes n ON e.dst = n.id "
         f"WHERE e.edge_type = 'instance_of' AND e.source_system = 'ontology' "
         f"ORDER BY n.ontology_type, e.src LIMIT 100"
     )
@@ -1432,7 +1442,7 @@ def _gather_graphrag(query: str, cancel: threading.Event,
             )
             fallback_sql = (
                 f"SELECT table_name, domain, subdomain, comment, has_pii, row_count "
-                f"FROM {CATALOG}.{SCHEMA}.table_knowledge_base "
+                f"FROM {out_catalog()}.{out_schema()}.table_knowledge_base "
                 f"WHERE {like_clauses} LIMIT 20"
             )
             fb_tr = _safe_tool_call(
@@ -1915,7 +1925,7 @@ def run_deep_analysis_streaming(
             _local.routing_trace = []
             _local.cancel_event = None
 
-    threading.Thread(target=_run, daemon=True).start()
+    threading.Thread(target=_bind_ctx(_run), daemon=True).start()
     return q, cancel
 
 
@@ -2015,8 +2025,8 @@ def run_deep_analysis_compare(
     if progress_queue:
         progress_queue.put({"stage": "starting"})
 
-    t1 = threading.Thread(target=_run_variant, args=("with_graph", False), daemon=True)
-    t2 = threading.Thread(target=_run_variant, args=("without_graph", True), daemon=True)
+    t1 = threading.Thread(target=_bind_ctx(_run_variant), args=("with_graph", False), daemon=True)
+    t2 = threading.Thread(target=_bind_ctx(_run_variant), args=("without_graph", True), daemon=True)
     t1.start()
     t2.start()
     t1.join(timeout=150)

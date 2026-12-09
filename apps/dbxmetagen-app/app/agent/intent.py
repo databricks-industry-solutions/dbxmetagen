@@ -15,6 +15,14 @@ from typing import Dict, List, Literal, Optional
 from databricks_langchain import ChatDatabricks
 
 from agent.tracing import trace
+from exec_context import current_output as _current_output
+
+def out_catalog() -> str:
+    return _current_output()[0]
+
+def out_schema() -> str:
+    return _current_output()[1]
+
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +73,9 @@ DOMAIN_KEYWORDS: dict[str, list[str]] = {
     "discovery": ["find", "search", "similar", "about", "describe", "what is", "what are"],
 }
 
-KB_TABLE_CONTEXT = f"""Available knowledge base tables in {CATALOG}.{SCHEMA}:
+def KB_TABLE_CONTEXT() -> str:
+    """Built per call: it names the active output schema."""
+    return f"""Available knowledge base tables in {out_catalog()}.{out_schema()}:
 - table_knowledge_base: table_name, catalog, `schema`, comment, domain, subdomain, has_pii, has_phi
 - column_knowledge_base: table_name, column_name, comment, data_type, classification
 - ontology_entities: entity_id, entity_name, entity_type, description, source_tables, confidence, entity_uri, source_ontology
@@ -97,7 +107,7 @@ Current Query: {question}
 Conversation History:
 {conv_ctx}
 
-{KB_TABLE_CONTEXT}
+{KB_TABLE_CONTEXT()}
 
 ## Tasks
 

@@ -1,3 +1,4 @@
+import { apiFetch } from '../deployment'
 import React, { useState, useEffect, useRef, useMemo } from 'react'
 import { safeFetchObj, ErrorBanner, PrereqBanner } from '../App'
 import { cachedFetch, TTL } from '../apiCache'
@@ -86,14 +87,14 @@ export default function GenieBuilder({ onNavigate, pipelineStats }) {
   }, [loading])
 
   useEffect(() => {
-    fetch('/api/catalogs').then(r => r.ok ? r.json() : []).then(setCatalogs)
+    apiFetch('/api/catalogs').then(r => r.ok ? r.json() : []).then(setCatalogs)
       .catch(e => setFetchErrors(prev => ({ ...prev, catalogs: e.message })))
     // Metric views are fetched by the [selectedProject] effect below, which also runs
     // on mount (selectedProject === '' -> unfiltered) -- so no separate fetch here.
-    fetch('/api/semantic-layer/projects').then(r => r.ok ? r.json() : []).then(d => { if (Array.isArray(d)) setProjects(d) }).catch(() => {})
-    fetch('/api/kpis').then(r => r.ok ? r.json() : []).then(setKpis)
+    apiFetch('/api/semantic-layer/projects').then(r => r.ok ? r.json() : []).then(d => { if (Array.isArray(d)) setProjects(d) }).catch(() => {})
+    apiFetch('/api/kpis').then(r => r.ok ? r.json() : []).then(setKpis)
       .catch(e => setFetchErrors(prev => ({ ...prev, kpis: e.message })))
-    fetch('/api/config').then(r => r.ok ? r.json() : {}).then(c => {
+    apiFetch('/api/config').then(r => r.ok ? r.json() : {}).then(c => {
       setWorkspaceHost(c.workspace_host || '')
       if (c.catalog_name) setSelectedCatalog(c.catalog_name)
     }).catch(e => setFetchErrors(prev => ({ ...prev, config: e.message })))
@@ -102,7 +103,7 @@ export default function GenieBuilder({ onNavigate, pipelineStats }) {
   }, [])
 
   const loadTrackedSpaces = () => {
-    fetch('/api/genie/spaces').then(r => r.ok ? r.json() : []).then(setTrackedSpaces)
+    apiFetch('/api/genie/spaces').then(r => r.ok ? r.json() : []).then(setTrackedSpaces)
       .catch(e => setFetchErrors(prev => ({ ...prev, spaces: e.message })))
   }
 
@@ -111,7 +112,7 @@ export default function GenieBuilder({ onNavigate, pipelineStats }) {
     const url = selectedProject
       ? `/api/semantic/metric-views?status=applied&project_id=${selectedProject}`
       : '/api/semantic/metric-views?status=applied'
-    fetch(url).then(r => r.ok ? r.json() : []).then(d => { setMetricViews(d); setMvsLoading(false) })
+    apiFetch(url).then(r => r.ok ? r.json() : []).then(d => { setMetricViews(d); setMvsLoading(false) })
       .catch(e => { setMvsLoading(false); setFetchErrors(prev => ({ ...prev, metricViews: e.message })) })
   }, [selectedProject])
 
@@ -154,7 +155,7 @@ export default function GenieBuilder({ onNavigate, pipelineStats }) {
     if (!selectedTables.length && !selectedMVs.size) return setError('Select at least one table or metric view first')
     setSuggestingQs(true); setError(null)
     try {
-      const res = await fetch('/api/genie/generate-questions', {
+      const res = await apiFetch('/api/genie/generate-questions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ table_identifiers: selectedTables, metric_view_names: [...selectedMVs], business_context: businessContext || undefined }),
@@ -183,7 +184,7 @@ export default function GenieBuilder({ onNavigate, pipelineStats }) {
       body.refinement_feedback = feedback
       body.prior_result = priorResult
     }
-    const res = await fetch('/api/genie/generate', {
+    const res = await apiFetch('/api/genie/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -240,7 +241,7 @@ export default function GenieBuilder({ onNavigate, pipelineStats }) {
         }))
     }
     try {
-      const res = await fetch('/api/genie/create', {
+      const res = await apiFetch('/api/genie/create', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -500,10 +501,10 @@ export default function GenieBuilder({ onNavigate, pipelineStats }) {
       </div>
 
       {fetchErrors.metricViews && (
-        <p className="text-xs text-amber-600 dark:text-amber-400 px-1">Could not load metric views. <button onClick={() => { setFetchErrors(p => ({ ...p, metricViews: null })); fetch('/api/semantic/metric-views?status=applied').then(r => r.ok ? r.json() : []).then(setMetricViews).catch(e => setFetchErrors(p => ({ ...p, metricViews: e.message }))) }} className="underline">Retry</button></p>
+        <p className="text-xs text-amber-600 dark:text-amber-400 px-1">Could not load metric views. <button onClick={() => { setFetchErrors(p => ({ ...p, metricViews: null })); apiFetch('/api/semantic/metric-views?status=applied').then(r => r.ok ? r.json() : []).then(setMetricViews).catch(e => setFetchErrors(p => ({ ...p, metricViews: e.message }))) }} className="underline">Retry</button></p>
       )}
       {fetchErrors.kpis && (
-        <p className="text-xs text-amber-600 dark:text-amber-400 px-1">Could not load KPIs. <button onClick={() => { setFetchErrors(p => ({ ...p, kpis: null })); fetch('/api/kpis').then(r => r.ok ? r.json() : []).then(setKpis).catch(e => setFetchErrors(p => ({ ...p, kpis: e.message }))) }} className="underline">Retry</button></p>
+        <p className="text-xs text-amber-600 dark:text-amber-400 px-1">Could not load KPIs. <button onClick={() => { setFetchErrors(p => ({ ...p, kpis: null })); apiFetch('/api/kpis').then(r => r.ok ? r.json() : []).then(setKpis).catch(e => setFetchErrors(p => ({ ...p, kpis: e.message }))) }} className="underline">Retry</button></p>
       )}
 
 
@@ -868,7 +869,7 @@ export default function GenieBuilder({ onNavigate, pipelineStats }) {
                       <button onClick={async () => {
                         if (!confirm(`Delete Genie space "${s.title}"?`)) return
                         try {
-                          const res = await fetch(`/api/genie/spaces/${s.space_id}`, { method: 'DELETE' })
+                          const res = await apiFetch(`/api/genie/spaces/${s.space_id}`, { method: 'DELETE' })
                           if (!res.ok) { const d = await res.json().catch(() => ({})); setError(d.detail || 'Delete failed'); return }
                           loadTrackedSpaces()
                         } catch (e) { setError(e.message || 'Delete failed') }

@@ -15,6 +15,7 @@ import sys
 sys.path.append("../../src")
 
 import os
+import yaml
 from datetime import datetime
 
 dbutils.widgets.text("catalog_name", "dev_integration_tests", "Catalog Name")
@@ -339,28 +340,29 @@ print("[TEST 11] PASSED: nonexistent table returns valid fallback dict (domain='
 
 # COMMAND ----------
 # MAGIC %md
-# MAGIC ## Test 12: Empty ontology_bundle must NOT resolve to general.yaml
+# MAGIC ## Test 12: Empty ontology_bundle resolves to the general taxonomy
 # MAGIC
-# MAGIC This catches the regression where `get_widgets()` stripped empty strings,
-# MAGIC causing `MetadataConfig` to keep the YAML default `ontology_bundle="general"`.
-# MAGIC The domain classifier would then load `general.yaml` (6 generic domains)
-# MAGIC instead of the healthcare config, producing 0% accuracy on healthcare tables.
+# MAGIC An empty `ontology_bundle` means "the default generic ontology", and with no
+# MAGIC `domain_config_path` the domain classifier uses the general taxonomy. (It used to
+# MAGIC fall back to the healthcare config silently.) Healthcare runs must select the
+# MAGIC healthcare bundle or pass `domain_config_path` explicitly. `none`/`off` (ontology
+# MAGIC disabled) also use the general taxonomy.
 
 # COMMAND ----------
 
-config_empty_bundle = load_domain_config(bundle_path="", config_path=None)
-domains_empty = config_empty_bundle.get("domains", {})
-# With empty bundle_path, should fall to hardcoded healthcare fallback or unknown
-# Must NOT be the 6-domain general config
-general_only_domains = {"finance", "operations", "workforce", "customer", "technology", "governance"}
-if set(domains_empty.keys()) == general_only_domains:
-    raise AssertionError(
-        f"Empty bundle_path loaded general.yaml ({len(domains_empty)} domains). "
-        f"This is the root cause of the domain=0 eval bug."
-    )
+general_path = os.path.join(repo_root, "configurations", "domain_config_general.yaml")
+with open(general_path) as _f:
+    general_keys = set(yaml.safe_load(_f)["domains"])
 
-print(f"[TEST 12] PASSED: empty bundle_path did NOT load general.yaml "
-      f"(got {len(domains_empty)} domains: {list(domains_empty.keys())[:5]}...)")
+for _bundle in ("", "none", "off"):
+    _cfg = load_domain_config(bundle_path=_bundle, config_path=None)
+    _keys = set(_cfg.get("domains", {}))
+    if _keys != general_keys:
+        raise AssertionError(
+            f"bundle_path={_bundle!r} loaded {sorted(_keys)[:6]}..., expected the general taxonomy"
+        )
+
+print("[TEST 12] PASSED: '', 'none' and 'off' all load the general taxonomy")
 
 # COMMAND ----------
 # MAGIC %md

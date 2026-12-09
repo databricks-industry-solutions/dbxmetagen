@@ -477,6 +477,18 @@ All output tables are standard Delta tables in your output schema (`{catalog}.{s
 
 The ontology and graph system is inspired by semantic web standards (RDF, OWL, SHACL) but stores everything in Delta tables queryable via SQL. Industry bundles align with domain standards (FHIR, OMOP, Schema.org). See [docs/formal_semantics.md](docs/formal_semantics.md) for a detailed comparison.
 
+### Running without an ontology
+
+Set `ontology_bundle` to `none` (or `off`) when no ontology fits your estate. In the app, pick **None (no ontology)**. With the ontology off:
+
+- The ontology tasks in the analytics pipeline (`build_ontology_vector_index`, `build_ontology`, `validate_ontology`, `refresh_ontology_edges`) exit early and report `skipped: ontology disabled`. The rest of the pipeline runs as usual.
+- FK prediction ignores every ontology-derived signal, including ontology rows left by an earlier run. Name, embedding and value-overlap evidence still apply.
+- Domain classification uses the general taxonomy unless you set `domain_config_path`.
+
+An empty `ontology_bundle` is different: it means the default generic ontology (`general`). With no `domain_config_path`, an empty bundle now uses the general domain taxonomy. Earlier versions fell back to the healthcare taxonomy without saying so. For healthcare domains, choose the `healthcare` bundle or set `domain_config_path`.
+
+Switching an output schema that already has ontology output to `none` stops any *new* ontology influence right away. Old rows stay visible in ontology views until you clean them up. To remove them, run the full analytics pipeline once with `ontology_bundle=none`, `sweep_stale_entities=true`, `sweep_stale_edges=true` and `incremental=false`. That run deletes auto-discovered entities and column properties on the tables in scope (steward-locked rows are kept) and retracts ontology-derived FK predictions. Ontology edges in `graph_edges` are cleared only when `table_names` is empty (the whole output schema), because that sweep is schema-wide.
+
 ## Human Review
 
 Every pipeline step produces AI-generated output meant to be reviewed before it's applied to Unity Catalog. By default, `apply_ddl=false` -- nothing touches your catalog until you review and apply.
@@ -530,6 +542,35 @@ If your data spans multiple domains (e.g., clinical + financial), deploy to **se
 - `catalog.metadata_financial` with `ontology_bundle=schema_org`
 
 Switching `ontology_bundle` on the same schema between runs works but creates orphaned downstream data (stale docs, edges, embeddings). Clean up by enabling `sweep_stale_docs=true` and `sweep_stale_edges=true` on the next pipeline run, or see "Cleaning Up Previous Runs" below.
+
+### Deployments
+
+A **Deployment** (app: More > Deployments) saves that pairing once: source tables (`catalog.schema.table` or `catalog.schema.*`), an ontology bundle (or **None**), a domain taxonomy, and the output schema it owns. When you launch Generate Metadata or the analytics pipeline from a Deployment, the server fills in the tables, ontology, domain and output schema from the registry.
+
+Rules the app enforces:
+
+- One Deployment per output schema, and a source table belongs to at most one Deployment (generation writes comments and tags back to the source).
+- An output schema that already holds ontology output keeps its ontology. To change the ontology, including turning it off, create a new Deployment with a fresh output schema. The old one stays intact until you deactivate it.
+- A Deployment can't take over a schema that holds another ontology's output.
+- A launch whose tables resolve to nothing is refused.
+
+Output schemas must already exist. An admin creates each one and grants access:
+
+```bash
+scripts/grant_app_permissions.sh -t <target> -p <profile> --schema my_catalog.metadata_commercial
+```
+
+Customer context, acronyms, column descriptions and imported ontologies stay in the app's home schema and apply to every Deployment. Jobs read them from there through the `context_catalog_name` / `context_schema_name` job parameters, which default to the output schema when you run jobs directly.
+
+The header has a **Deployment** picker. Each browser tab works on one Deployment's output schema at a time: review, knowledge base, ERD, metric views, Genie, downloads, agent chat and job launches all use that schema. Tabs are independent, and a new tab starts with your last choice. With no Deployments, the picker is hidden and the app works on its home schema as before.
+
+To grant the app on every Deployment's output schema at once:
+
+```bash
+scripts/grant_app_permissions.sh -t <target> -p <profile> --all-deployments
+```
+
+Current limits: the Lakebase graph sync runs only for the home schema, so graph views for other Deployments read Unity Catalog directly (slower). Each job still runs one at a time across all schemas. The registry is enforced for app launches; jobs run from the CLI or a schedule take their parameters as given. The Deployment picker chooses a working context and is not an access boundary.
 
 ## Cleaning Up Previous Runs
 

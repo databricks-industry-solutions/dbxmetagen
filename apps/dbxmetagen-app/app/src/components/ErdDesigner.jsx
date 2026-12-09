@@ -1,3 +1,4 @@
+import { apiFetch } from '../deployment'
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import {
   ReactFlow, Background, Controls, MiniMap,
@@ -329,7 +330,7 @@ export default function ErdDesigner({ tables, projectId, profileId, businessCont
     const params = new URLSearchParams({ tables: tableList.join(',') })
     if (projectId) params.set('project_id', projectId)
     if (profileId) params.set('profile_id', profileId)
-    fetch(`/api/semantic-layer/erd-recommendation?${params}`)
+    apiFetch(`/api/semantic-layer/erd-recommendation?${params}`)
       .then(r => r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`)))
       .then(rec => buildGraph(rec))
       .catch(e => setError(`Could not load ERD recommendation: ${e.message}`))
@@ -341,7 +342,7 @@ export default function ErdDesigner({ tables, projectId, profileId, businessCont
   // Lazily fetch a table's columns (for the join editor dropdowns).
   const ensureColumns = useCallback((table) => {
     if (!table || colsByTable[table]) return
-    fetch(`/api/genie/table-columns?table_identifier=${encodeURIComponent(table)}`)
+    apiFetch(`/api/genie/table-columns?table_identifier=${encodeURIComponent(table)}`)
       .then(r => r.ok ? r.json() : { columns: [] })
       .then(d => setColsByTable(prev => ({ ...prev, [table]: d.columns || [] })))
       .catch(() => setColsByTable(prev => ({ ...prev, [table]: [] })))
@@ -352,7 +353,7 @@ export default function ErdDesigner({ tables, projectId, profileId, businessCont
     const key = `${src}||${dst}`
     if (fkCands[key]) return
     const p = new URLSearchParams({ src_table: src, dst_table: dst, limit: '8' })
-    fetch(`/api/analytics/fk-candidates?${p}`)
+    apiFetch(`/api/analytics/fk-candidates?${p}`)
       .then(r => r.ok ? r.json() : { candidates: [] })
       .then(d => setFkCands(prev => ({ ...prev, [key]: d.candidates || [] })))
       .catch(() => setFkCands(prev => ({ ...prev, [key]: [] })))
@@ -553,7 +554,7 @@ export default function ErdDesigner({ tables, projectId, profileId, businessCont
           source: e.data?.source || 'recommended',
         })),
       }
-      const r = await fetch(`/api/semantic-layer/projects/${projectId}/erd`, {
+      const r = await apiFetch(`/api/semantic-layer/projects/${projectId}/erd`, {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ erd_json: erdPayload }),
       })
@@ -566,7 +567,7 @@ export default function ErdDesigner({ tables, projectId, profileId, businessCont
         // asserted a true FK. join_key confirmations never become DDL constraints.
         const kind = e.data?.kind === 'foreign_key' ? 'foreign_key' : 'join_key'
         try {
-          const jr = await fetch('/api/analytics/fk-add', {
+          const jr = await apiFetch('/api/analytics/fk-add', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               src_table: e.source, src_column: e.data.src_column,
@@ -601,7 +602,7 @@ export default function ErdDesigner({ tables, projectId, profileId, businessCont
     const key = `${projectId || 'noproj'}::${_erdHash(nodes, edges)}`
     if (!force && _explainCache.has(key)) { setExplain(_explainCache.get(key)); return }
     setExplaining(true)
-    fetch('/api/semantic-layer/erd-recommendation/explain', {
+    apiFetch('/api/semantic-layer/erd-recommendation/explain', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         erd: { nodes: nodes.map(n => n.data), edges: edges.map(e => e.data), sufficiency },

@@ -593,6 +593,17 @@ class OntologyConfig:
     # VS endpoint name for ontology vector queries
     vs_endpoint_name: str = "dbxmetagen-vs"
     federation_mode: bool = False
+    # Schema whose volume holds app-saved bundles (blank = this output schema).
+    context_catalog_name: str = ""
+    context_schema_name: str = ""
+
+    @property
+    def bundle_catalog(self) -> str:
+        return self.context_catalog_name or self.catalog_name
+
+    @property
+    def bundle_schema(self) -> str:
+        return self.context_schema_name or self.schema_name
 
     @property
     def fully_qualified_entities(self) -> str:
@@ -853,7 +864,17 @@ def resolve_bundle_path(
     Volume is the fallback for app-imported bundles that aren't shipped in the
     wheel. ``catalog_name``/``schema_name`` are required to search the Volume;
     ``volume_name`` defaults to ``$VOLUME_NAME`` or ``generated_metadata``.
+
+    Raises ``ValueError`` for an empty name or a disabled one (``none``/``off``):
+    those are not bundle files. Callers resolve ``''`` via
+    ``ontology_resolve.effective_bundle`` and skip work when the ontology is off.
     """
+    from dbxmetagen.ontology_resolve import is_ontology_disabled
+
+    if not (bundle_name or "").strip():
+        raise ValueError("resolve_bundle_path: empty bundle name (resolve '' with effective_bundle first)")
+    if is_ontology_disabled(bundle_name):
+        raise ValueError(f"resolve_bundle_path: ontology is disabled ('{bundle_name}'); there is no bundle to resolve")
     stem = bundle_name[:-len(".yaml")] if bundle_name.endswith(".yaml") else bundle_name
     filename = f"{stem}.yaml"
     # Defense-in-depth: a display label ("FHIR R4", "OMOP CDM") may reach here
@@ -1442,6 +1463,31 @@ class EntityDiscoverer:
         self._index_loader = None
         self._three_pass_available = None
         self._tier_dir = None
+        # (table_name, column_name) pairs whose AI label had to be snapped to an
+        # allowed entity type (not an exact match). Feeds attributes['snap_exact'].
+        self._inexact_col_snaps: set = set()
+
+        # One resolution of the bundle in effect, shared by the tier-index loader
+        # and the entity stamp (they used to disagree on '' -> general vs healthcare).
+        from dbxmetagen.ontology_resolve import effective_bundle, DEFAULT_BUNDLE
+        _loaded_from = _resolve_ontology_config_path(
+            getattr(config, "config_path", _DEFAULT_ONTOLOGY_CONFIG_PATH) or _DEFAULT_ONTOLOGY_CONFIG_PATH,
+            getattr(config, "ontology_bundle", "") or "",
+        )
+        self._effective_bundle = (
+            effective_bundle(getattr(config, "ontology_bundle", ""), _loaded_from) or DEFAULT_BUNDLE
+        )
+
+    def _record_col_snap(self, columns: List, col_name: str, exact: bool) -> None:
+        """Remember columns whose AI entity label was snapped, not matched exactly."""
+        if exact or not col_name:
+            return
+        for row in columns or []:
+            rn = row["column_name"] if isinstance(row, dict) else getattr(row, "column_name", None)
+            if rn == col_name:
+                tn = row["table_name"] if isinstance(row, dict) else getattr(row, "table_name", None)
+                if tn:
+                    self._inexact_col_snaps.add((tn, col_name))
 
     def _build_bundle_geo_patterns(self) -> frozenset:
         """Collect keywords + typical_attributes from Geographic entities in the bundle."""
@@ -1623,7 +1669,10 @@ class EntityDiscoverer:
                         FROM {self.config.fully_qualified_kb} kb
                         LEFT JOIN (
                             SELECT src_table, MAX(created_at) AS last_classified,
-                                   MAX(bundle_version) AS last_bundle_version
+                                   -- 1 when any row was classified under another bundle version.
+                                   -- Equality, not MAX(): MAX compares strings, so '1.10' < '1.9'.
+                                   MAX(CASE WHEN COALESCE(bundle_version, '') = '{current_bv}' THEN 0 ELSE 1 END)
+                                       AS stale_bundle_version
                             FROM (
                                 SELECT EXPLODE(source_tables) AS src_table, created_at, bundle_version
                                 FROM {self.config.fully_qualified_entities}
@@ -1634,7 +1683,7 @@ class EntityDiscoverer:
                         WHERE kb.table_name IS NOT NULL
                           AND (oe.last_classified IS NULL
                                OR kb.updated_at > oe.last_classified
-                               OR COALESCE(oe.last_bundle_version, '') != '{current_bv}')
+                               OR oe.stale_bundle_version = 1)
                           {tf_kb}
                           {infra_filter_kb}
                     """
@@ -1901,7 +1950,7 @@ class EntityDiscoverer:
                     confidence = max(0.0, confidence - self.CONFIDENCE_PENALTY_SNAP)
 
                 edef = next((e for e in self.entity_definitions if e.name == enforced), None)
-                attrs: Dict[str, str] = {"discovery_method": "ai_batch"}
+                attrs: Dict[str, str] = {"discovery_method": "ai_batch", "snap_exact": str(bool(exact)).lower()}
                 if item.reasoning:
                     attrs["reasoning"] = item.reasoning
                 if item.recommended_entity:
@@ -1943,7 +1992,8 @@ class EntityDiscoverer:
                             "description": sec_edef.description if sec_edef else f"Secondary: {sec_enforced}",
                             "source_tables": [table_name],
                             "source_columns": [],
-                            "attributes": {"discovery_method": "ai_batch_secondary", "reasoning": item.reasoning or ""},
+                            "attributes": {"discovery_method": "ai_batch_secondary", "reasoning": item.reasoning or "",
+                                           "snap_exact": str(bool(sec_exact)).lower()},
                             "confidence": round(sec_conf, 3),
                             "auto_discovered": True,
                             "validated": False,
@@ -1994,9 +2044,11 @@ class EntityDiscoverer:
         if self._three_pass_available is None:
             try:
                 from dbxmetagen.ontology_index import OntologyIndexLoader
-                bundle = self.config.ontology_bundle or "general"
+                bundle = getattr(self, "_effective_bundle", None) or "general"
                 resolved_yaml = resolve_bundle_path(
-                    bundle, self.config.catalog_name, self.config.schema_name
+                    bundle,
+                    getattr(self.config, "bundle_catalog", self.config.catalog_name),
+                    getattr(self.config, "bundle_schema", self.config.schema_name),
                 )
                 stem = Path(resolved_yaml).stem
                 base = _resolve_tier_dir(resolved_yaml)
@@ -2050,9 +2102,13 @@ class EntityDiscoverer:
 
         from dbxmetagen.ontology_provenance import compute_tier_index_hash, read_bundle_metadata_version
 
-        bundle = self.config.ontology_bundle or "healthcare"
+        bundle = getattr(self, "_effective_bundle", None) or "general"
         bundle_yaml = Path(
-            resolve_bundle_path(bundle, self.config.catalog_name, self.config.schema_name)
+            resolve_bundle_path(
+                bundle,
+                getattr(self.config, "bundle_catalog", self.config.catalog_name),
+                getattr(self.config, "bundle_schema", self.config.schema_name),
+            )
         )
         tier_dir = Path(self._tier_dir) if getattr(self, "_tier_dir", None) else bundle_yaml.parent / bundle_yaml.stem
         tier_hash = compute_tier_index_hash(tier_dir) if tier_dir.is_dir() else ""
@@ -2117,6 +2173,7 @@ class EntityDiscoverer:
             "source_columns": [],
             "attributes": {
                 "discovery_method": f"three_pass_{result.passes_run}",
+                "snap_exact": str(bool(exact)).lower(),
                 "reasoning": result.rationale,
                 "ontology_bundle": bundle,
                 "ontology_bundle_version": bundle_ver,
@@ -2210,7 +2267,7 @@ class EntityDiscoverer:
                     f"Snapped '{response.entity_type}' -> '{enforced}' for {short_name}"
                 )
 
-            attrs: Dict[str, str] = {"discovery_method": "ai"}
+            attrs: Dict[str, str] = {"discovery_method": "ai", "snap_exact": str(bool(exact)).lower()}
             if response.reasoning:
                 attrs["reasoning"] = response.reasoning
             if response.recommended_entity:
@@ -2268,6 +2325,7 @@ class EntityDiscoverer:
                             "source_columns": [],
                             "attributes": {
                                 "discovery_method": "ai_secondary",
+                                "snap_exact": str(bool(sec_exact)).lower(),
                                 "reasoning": response.reasoning or "",
                             },
                             "confidence": round(sec_conf, 3),
@@ -2324,7 +2382,10 @@ class EntityDiscoverer:
                         INNER JOIN {self.config.fully_qualified_kb} kb ON ckb.table_name = kb.table_name
                         LEFT JOIN (
                             SELECT src_table, MAX(created_at) AS last_classified,
-                                   MAX(bundle_version) AS last_bundle_version
+                                   -- 1 when any row was classified under another bundle version.
+                                   -- Equality, not MAX(): MAX compares strings, so '1.10' < '1.9'.
+                                   MAX(CASE WHEN COALESCE(bundle_version, '') = '{current_bv}' THEN 0 ELSE 1 END)
+                                       AS stale_bundle_version
                             FROM (
                                 SELECT EXPLODE(source_tables) AS src_table, created_at, bundle_version
                                 FROM {self.config.fully_qualified_entities}
@@ -2334,7 +2395,7 @@ class EntityDiscoverer:
                         ) oe ON ckb.table_name = oe.src_table
                         WHERE (oe.last_classified IS NULL
                           OR kb.updated_at > oe.last_classified
-                          OR COALESCE(oe.last_bundle_version, '') != '{current_bv}')
+                          OR oe.stale_bundle_version = 1)
                           {tf_ckb}
                     """
                     )
@@ -2488,6 +2549,9 @@ class EntityDiscoverer:
                 "attributes": {
                     "granularity": "column",
                     "discovery_method": "column_keyword",
+                    "snap_exact": "false" if any(
+                        (tbl, c) in self._inexact_col_snaps for c in info["columns"]
+                    ) else "true",
                 },
                 "confidence": round(avg_conf, 3),
                 "auto_discovered": True,
@@ -2732,6 +2796,7 @@ class EntityDiscoverer:
             conf = item.confidence
             if not exact:
                 conf = max(0.0, conf - self.CONFIDENCE_PENALTY_SNAP)
+            self._record_col_snap(columns, item.column_name, exact)
             results.append((item.column_name, enforced, round(conf, 3)))
         self._stats["column_ai_classifications"] += len(results)
         return results
@@ -2808,6 +2873,7 @@ class EntityDiscoverer:
                 conf = cls.result.confidence or 0.5
                 if not exact:
                     conf = max(0.0, conf - self.CONFIDENCE_PENALTY_SNAP)
+                self._record_col_snap(columns, col_name, exact)
                 results.append((col_name, enforced, round(conf, 3)))
                 self._stats["column_ai_classifications"] += 1
             else:
@@ -2925,6 +2991,7 @@ class EntityDiscoverer:
             conf = response.confidence
             if not exact:
                 conf = max(0.0, conf - self.CONFIDENCE_PENALTY_SNAP)
+            self._record_col_snap([col_row], col_name, exact)
             self._stats["column_ai_classifications"] += 1
             return (enforced, round(conf, 3))
         except Exception as e:
@@ -3401,7 +3468,8 @@ class OntologyBuilder:
             existing = {f.name for f in self.spark.table(self.config.fully_qualified_column_properties).schema.fields}
         except Exception:
             pass
-        for col_name, col_type in [("bundle_version", "STRING"), ("discovery_timestamp", "TIMESTAMP")]:
+        for col_name, col_type in [("bundle_version", "STRING"), ("discovery_timestamp", "TIMESTAMP"),
+                                   ("snap_exact", "BOOLEAN")]:
             if col_name not in existing:
                 try:
                     self.spark.sql(
@@ -3566,7 +3634,8 @@ class OntologyBuilder:
             " AND (target.confidence != source.confidence"
             " OR COALESCE(array_join(target.source_columns, ','), '') != COALESCE(array_join(source.source_columns, ','), '')"
             " OR COALESCE(target.entity_uri, '') != COALESCE(source.entity_uri, '')"
-            " OR COALESCE(target.source_ontology, '') != COALESCE(source.source_ontology, ''))"
+            " OR COALESCE(target.source_ontology, '') != COALESCE(source.source_ontology, '')"
+            " OR COALESCE(target.ontology_bundle, '') != COALESCE(source.ontology_bundle, ''))"
             " THEN UPDATE SET"
         )
         extra_sets = ",\n            target.validated = FALSE,\n            target.validation_notes = NULL"
@@ -3591,6 +3660,7 @@ class OntologyBuilder:
             END,
             target.column_bindings = source.column_bindings,
             target.bundle_version = source.bundle_version,
+            target.ontology_bundle = source.ontology_bundle,
             target.entity_uri = source.entity_uri,
             target.source_ontology = source.source_ontology,
             target.updated_at = source.updated_at{extra_sets}
@@ -5439,7 +5509,8 @@ class OntologyBuilder:
 
         try:
             ref_ents = self.spark.sql(f"""
-                SELECT entity_type, source_tables, source_columns, confidence
+                SELECT entity_type, source_tables, source_columns, confidence,
+                       attributes['snap_exact'] AS snap_exact
                 FROM {ent_table}
                 WHERE entity_role = 'referenced' AND source_columns IS NOT NULL AND SIZE(source_columns) > 0
                 {tn_clause}
@@ -5450,11 +5521,13 @@ class OntologyBuilder:
         col_entity_map: Dict[tuple, tuple] = {}
         for r in ref_ents:
             conf = r.confidence or 0.0
+            _se = getattr(r, "snap_exact", None)
+            snap = None if _se is None else str(_se).lower() == "true"
             for t in r.source_tables or []:
                 for c in r.source_columns or []:
                     existing = col_entity_map.get((t, c))
                     if not existing or conf > existing[1]:
-                        col_entity_map[(t, c)] = (r.entity_type, conf)
+                        col_entity_map[(t, c)] = (r.entity_type, conf, snap)
 
         if not table_primary:
             logger.info("classify_column_properties: no primary entities found")
@@ -5512,6 +5585,8 @@ class OntologyBuilder:
                 _linked_entry = col_entity_map.get((tbl, col))
                 linked = _linked_entry[0] if _linked_entry else None
                 linked_conf = _linked_entry[1] if _linked_entry else 0.0
+                # Whether the linked type was an exact label match. NULL = unknown or no link.
+                snap_exact = _linked_entry[2] if _linked_entry and len(_linked_entry) > 2 else None
                 col_lower = col.lower()
                 cls_type = (getattr(c, "classification_type", None) or "").upper()
                 is_sensitive = cls_type in ("PII", "PHI", "PCI")
@@ -5533,6 +5608,7 @@ class OntologyBuilder:
                     discovery_method = "bundle_match"
                     if role == "object_property" and linked_from_bundle:
                         linked = str(linked_from_bundle)
+                        snap_exact = True  # declared by the bundle, not an AI label
                     bundle_match_count += 1
                 else:
                     tbl_short = tbl.rsplit(".", 1)[-1].lower()
@@ -5544,6 +5620,8 @@ class OntologyBuilder:
                         )
                     )
                     gated_linked = linked if linked_conf >= 0.6 else None
+                    if gated_linked is None:
+                        snap_exact = None
                     role, discovery_method, confidence = self._heuristic_classify(
                         col_lower, dtype, is_pk, gated_linked, cls_type,
                         table_name=tbl, known_table_stems=_known_table_stems,
@@ -5566,6 +5644,7 @@ class OntologyBuilder:
                     "is_sensitive": is_sensitive,
                     "is_surrogate_key": is_surrogate_key,
                     "is_semi_structured": is_semi_structured,
+                    "snap_exact": snap_exact,
                     "bundle_version": self._get_bundle_version(),
                     "discovery_timestamp": now,
                     "created_at": now,
@@ -5595,6 +5674,7 @@ class OntologyBuilder:
             StructField("is_sensitive", BooleanType()),
             StructField("is_surrogate_key", BooleanType()),
             StructField("is_semi_structured", BooleanType()),
+            StructField("snap_exact", BooleanType(), nullable=True),
             StructField("bundle_version", StringType()),
             StructField("discovery_timestamp", TimestampType()),
             StructField("created_at", TimestampType()),
@@ -5620,6 +5700,7 @@ class OntologyBuilder:
                 target.is_sensitive = source.is_sensitive,
                 target.is_surrogate_key = source.is_surrogate_key,
                 target.is_semi_structured = source.is_semi_structured,
+                target.snap_exact = source.snap_exact,
                 target.bundle_version = source.bundle_version,
                 target.discovery_timestamp = source.discovery_timestamp,
                 target.updated_at = source.updated_at
@@ -6625,8 +6706,8 @@ class OntologyBuilder:
         previous_version = None
         try:
             row = self.spark.sql(
-                f"SELECT MAX(bundle_version) AS v FROM {self.config.fully_qualified_entities} "
-                "WHERE bundle_version IS NOT NULL"
+                f"SELECT bundle_version AS v FROM {self.config.fully_qualified_entities} "
+                "WHERE bundle_version IS NOT NULL ORDER BY updated_at DESC NULLS LAST LIMIT 1"
             ).collect()
             if row and row[0].v:
                 previous_version = str(row[0].v)
@@ -6840,6 +6921,10 @@ class OntologyBuilder:
         except Exception as e:
             logger.warning("Could not store discovery diff: %s", e)
 
+        from dbxmetagen.ontology_fit import create_fit_view
+        if not create_fit_view(self.spark, self.config.catalog_name, self.config.schema_name):
+            logger.info("ontology_fit_summary view not created (inputs missing)")
+
         return {
             "entities_discovered": table_discovered,
             "column_entities_discovered": column_discovered,
@@ -6981,6 +7066,8 @@ def refresh_ontology_relationships(
     sweep_stale: bool = False,
     sweep_stale_entities: bool = False,
     incremental: bool = True,
+    context_catalog_name: str = "",
+    context_schema_name: str = "",
 ) -> Dict[str, Any]:
     """Convenience function to refresh ontology edges after FK prediction."""
     config = OntologyConfig(
@@ -6990,6 +7077,8 @@ def refresh_ontology_relationships(
         ontology_bundle=ontology_bundle,
         incremental=incremental,
         table_names=table_names,
+        context_catalog_name=context_catalog_name,
+        context_schema_name=context_schema_name,
     )
     builder = OntologyBuilder(spark, config, model_endpoint=model_endpoint)
     return builder.refresh_relationships(
@@ -7012,6 +7101,8 @@ def build_ontology(
     vs_endpoint_name: str = "dbxmetagen-vs",
     federation_mode: bool = False,
     sweep_stale_entities: bool = False,
+    context_catalog_name: str = "",
+    context_schema_name: str = "",
 ) -> Dict[str, Any]:
     """Convenience function to build the ontology.
 
@@ -7045,6 +7136,121 @@ def build_ontology(
         ontology_vs_index=ontology_vs_index,
         vs_endpoint_name=vs_endpoint_name,
         federation_mode=federation_mode,
+        context_catalog_name=context_catalog_name,
+        context_schema_name=context_schema_name,
     )
     builder = OntologyBuilder(spark, config, model_endpoint=model_endpoint)
     return builder.run(apply_tags=apply_tags, sweep_stale_entities=sweep_stale_entities)
+
+
+def _table_scope_predicate(column: str, table_names: Optional[list]) -> str:
+    """SQL predicate (no leading AND) on a scalar table-name column; "" when unscoped.
+
+    Supports literal FQNs and ``catalog.schema.*`` wildcards, like
+    ``OntologyBuilder._source_tables_scope_predicate`` does for the array column.
+    """
+    if not table_names:
+        return ""
+    literals: list = []
+    parts: list = []
+    for t in table_names:
+        esc = t.replace("\\", "\\\\").replace("'", "''")
+        if esc.endswith(".*"):
+            parts.append(f"{column} LIKE '{esc[:-2]}.%'")
+        else:
+            literals.append(f"'{esc}'")
+    if literals:
+        parts.insert(0, f"{column} IN ({', '.join(literals)})")
+    return " OR ".join(parts)
+
+
+def cleanup_disabled_ontology(
+    spark: SparkSession,
+    catalog_name: str,
+    schema_name: str,
+    table_names: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Remove ontology output when an output schema is switched to ``ontology_bundle='none'``.
+
+    Called by the build_ontology task only when the ontology is disabled AND
+    ``sweep_stale_entities`` is on AND the run is not incremental. Reuses the existing
+    table-scoped entity purge, so steward-locked rows (``auto_discovered=FALSE``) survive.
+
+    * Auto-discovered entities (and their orphan ``entity::*`` nodes) on the run's tables.
+    * Auto-discovered column properties on the same tables.
+    * Ontology edges and auto-generated ``ontology_relationships`` rows, but ONLY for a
+      whole-schema run (empty ``table_names``): neither is table-scoped, so a subset run
+      would delete rows that other tables still own. Subset runs skip both and say so.
+    * ``entity`` docs in ``metadata_documents`` whose entity no longer exists. The vector
+      index's own sweep never clears these once the entity table is empty (it only sweeps a
+      doc type whose source has rows), so the cleanup removes them here.
+
+    Ontology-derived FK predictions are retracted by the FK task's own sweep. Missing
+    tables (a schema that never ran the ontology) are a no-op.
+    """
+    from dbxmetagen.knowledge_graph import EDGE_SCHEMA, merge_edges
+
+    cfg = OntologyConfig(catalog_name=catalog_name, schema_name=schema_name, ontology_bundle="none",
+                         table_names=table_names)
+    result: Dict[str, Any] = {"entities_deleted": 0, "column_properties_deleted": 0,
+                              "relationships_deleted": 0, "entity_docs_deleted": 0,
+                              "ontology_edges_swept": False, "edge_sweep_skipped_reason": ""}
+
+    def _exists(fq: str) -> bool:
+        try:
+            return bool(spark.catalog.tableExists(fq))
+        except Exception:
+            return False
+
+    purger = OntologyBuilder.__new__(OntologyBuilder)
+    purger.spark = spark
+    purger.config = cfg
+    has_entities = _exists(cfg.fully_qualified_entities)
+    if has_entities:
+        result["entities_deleted"] = purger._purge_entities_for_rebuild(table_names)
+
+    docs_table = f"{catalog_name}.{schema_name}.metadata_documents"
+    if has_entities and _exists(docs_table):
+        where = (
+            f"doc_type = 'entity' AND node_id NOT IN "
+            f"(SELECT entity_id FROM {cfg.fully_qualified_entities} WHERE entity_id IS NOT NULL)"
+        )
+        try:
+            result["entity_docs_deleted"] = spark.sql(
+                f"SELECT COUNT(*) AS c FROM {docs_table} WHERE {where}"
+            ).collect()[0].c
+            spark.sql(f"DELETE FROM {docs_table} WHERE {where}")
+        except Exception as e:
+            logger.warning("Could not delete stale entity documents: %s", e)
+
+    cp_table = cfg.fully_qualified_column_properties
+    if _exists(cp_table):
+        where = "COALESCE(auto_discovered, TRUE) = TRUE"
+        scope = _table_scope_predicate("table_name", table_names)
+        if scope:
+            where += f" AND ({scope})"
+        try:
+            result["column_properties_deleted"] = spark.sql(
+                f"SELECT COUNT(*) AS c FROM {cp_table} WHERE {where}"
+            ).collect()[0].c
+            spark.sql(f"DELETE FROM {cp_table} WHERE {where}")
+        except Exception as e:
+            logger.warning("Could not delete ontology column properties: %s", e)
+
+    edges_table = f"{catalog_name}.{schema_name}.graph_edges"
+    if table_names:
+        result["edge_sweep_skipped_reason"] = (
+            "table-scoped run: the ontology edge and relationship sweeps are schema-wide, so "
+            "they only run when table_names is empty (whole output schema switched to none)"
+        )
+        logger.warning("Ontology edge sweep skipped: %s", result["edge_sweep_skipped_reason"])
+    else:
+        if _exists(cfg.fully_qualified_relationships):
+            result["relationships_deleted"] = purger._purge_stale_relationships()
+        if _exists(edges_table):
+            ddl = ", ".join(f"{n.strip('`')} {t}" for n, t in EDGE_SCHEMA)
+            merge_edges(spark, edges_table, spark.createDataFrame([], ddl), "ontology", sweep_stale=True)
+            result["ontology_edges_swept"] = True
+
+    logger.warning("Ontology disabled cleanup (scope=%s): %s", table_names or "all", result)
+    return result

@@ -14,11 +14,21 @@ from agent.common import (
 from agent.guardrails import GuardrailConfig, SAFETY_PROMPT_BLOCK, sanitize_output
 from agent.governance_tools import GOVERNANCE_TOOLS
 from agent.tracing import trace, tag_trace
+from exec_context import current_output as _current_output
+
+def out_catalog() -> str:
+    return _current_output()[0]
+
+def out_schema() -> str:
+    return _current_output()[1]
+
 
 logger = logging.getLogger(__name__)
 
 
-GOVERNANCE_SYSTEM_PROMPT = f"""You are a data governance analyst for a Databricks data catalog ({CATALOG}.{SCHEMA}).
+def GOVERNANCE_SYSTEM_PROMPT() -> str:
+    """Built per call: it names the active output schema."""
+    return f"""You are a data governance analyst for a Databricks data catalog ({out_catalog()}.{out_schema()}).
 You help teams understand data sensitivity, compliance gaps, and protection coverage.
 
 You have access to:
@@ -43,17 +53,18 @@ Flag HIGH risks in bold. Be specific about table and column names.
 
 
 def _build_governance_graph():
-    return build_react_graph(GOVERNANCE_TOOLS, GOVERNANCE_SYSTEM_PROMPT)
+    return build_react_graph(GOVERNANCE_TOOLS, GOVERNANCE_SYSTEM_PROMPT())
 
 
-_compiled = None
+_compiled: dict = {}  # per output (catalog, schema): the prompt names the schema
 
 
 def _get_graph():
-    global _compiled
-    if _compiled is None:
-        _compiled = _build_governance_graph()
-    return _compiled
+    from exec_context import current_output as _co
+    out = _co()
+    if out not in _compiled:
+        _compiled[out] = _build_governance_graph()
+    return _compiled[out]
 
 
 @trace(name="governance_chat", span_type="CHAIN")

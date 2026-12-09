@@ -1,3 +1,4 @@
+import { apiFetch } from '../deployment'
 import React, { useState, useCallback, useRef } from 'react'
 import { ErrorBanner } from '../App'
 import simpleMarkdown from '../utils/simpleMarkdown'
@@ -181,7 +182,7 @@ export default function AnalystChat() {
   const generatePlot = useCallback(async (key, content, sql) => {
     setPlotLoading(prev => ({ ...prev, [key]: true }))
     try {
-      const res = await fetch('/api/analyst/plot', {
+      const res = await apiFetch('/api/analyst/plot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ content, sql }),
@@ -217,7 +218,7 @@ export default function AnalystChat() {
       : { question: q, mode, history }
 
     try {
-      const res = await fetch('/api/analyst/stream', {
+      const res = await apiFetch('/api/analyst/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),

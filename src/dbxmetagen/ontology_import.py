@@ -48,6 +48,10 @@ def owl_to_bundle_yaml(
     Returns:
         The bundle dict (includes ``_diagnostics`` key when 0 entities found)
     """
+    from dbxmetagen.ontology_resolve import is_reserved_bundle_name
+
+    if is_reserved_bundle_name(bundle_name):
+        raise ValueError(f"'{bundle_name}' is reserved (it turns the ontology off) and can't be a bundle name")
     try:
         import rdflib
         from rdflib import OWL, RDF, RDFS
