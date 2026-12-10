@@ -295,8 +295,9 @@ def read_table_with_type_conversion(
     spark: SparkSession, full_table_name: str
 ) -> DataFrame:
     """
-    Read a table with automatic conversion of special types (BINARY, VARIANT).
-    Uses SQL-based approach to handle VARIANT types which fail in Spark Connect schema access.
+    Read a table with automatic conversion of special types (BINARY, VARIANT,
+    TIMESTAMP, VOID). Uses SQL-based approach to handle VARIANT types which fail in
+    Spark Connect schema access.
 
     Args:
         spark: SparkSession
@@ -333,6 +334,15 @@ def read_table_with_type_conversion(
             # Convert TIMESTAMP to string to avoid Arrow overflow on out-of-range dates (e.g., 9999-12-31)
             logger.debug(f"Converting TIMESTAMP column '{col_name}' to string")
             select_exprs.append(f"CAST(`{col_name}` AS STRING) AS `{col_name}`")
+            has_special_types = True
+        elif col_type.upper() in ("VOID", "NULL"):
+            # A VOID column (e.g. created from an all-NULL CTAS column) holds only NULLs.
+            # On classic runtimes, scanning one can fail inside Spark with
+            # INTERNAL_ERROR_ATTRIBUTE_NOT_FOUND, even for a plain LIMIT, which made the
+            # whole table fail. Select a typed NULL literal instead: identical values,
+            # and the column is never scanned.
+            logger.debug(f"Selecting VOID column '{col_name}' as a NULL literal")
+            select_exprs.append(f"CAST(NULL AS STRING) AS `{col_name}`")
             has_special_types = True
         else:
             select_exprs.append(f"`{col_name}`")
