@@ -1,5 +1,7 @@
 import { apiFetch } from '../deployment'
 import React, { useState, useEffect, useCallback, useMemo, useRef, useLayoutEffect } from 'react'
+import { DdlPreviewPanel, ApplyResultsPanel } from './ExportApplyPanels'
+import { blocksCertified } from './exportApply'
 import { safeFetch, ErrorBanner, PrereqBanner } from '../App'
 import { FKApplyPanel } from './ForeignKeyGeneration'
 import { CoveragePanel } from './Coverage'
@@ -209,7 +211,9 @@ function ReviewEditor() {
   const COL_RENDER_CAP = 100
   const [colsShowAll, setColsShowAll] = useState({})
   const [saving, setSaving] = useState(false)
-  const [ddlSql, setDdlSql] = useState('')
+  // Export & Apply outputs, kept in separate panels: the SQL preview from Generate DDL and
+  // the results of Generate & Apply. Neither clears the other.
+  const [ddlPreview, setDdlPreview] = useState(null)
   const [ddlLoading, setDdlLoading] = useState(false)
   const [ddlApplyResult, setDdlApplyResult] = useState(null)
   // Comparison toggle (#248): off by default to keep the grid uncluttered and add
@@ -407,7 +411,7 @@ function ReviewEditor() {
       setError(`Selected ${selectedTables.length} tables — reduce to ${MAX_REVIEW_SELECTION} or fewer, or switch to schema mode to review a whole large schema.`)
       return
     }
-    setLoading(true); setError(null); setDdlSql(''); setDdlApplyResult(null); setExportResult(null)
+    setLoading(true); setError(null); setDdlPreview(null); setDdlApplyResult(null); setExportResult(null)
     setResultFilter(''); setResultSchemaFilter('')
     const body = scopeMode === 'schema'
       ? { schemas: [`${selectedCatalog}.${selectedSchema}`], offset, limit: REVIEW_PAGE_SIZE }
@@ -561,15 +565,25 @@ function ReviewEditor() {
     ...extra,
   })
 
+  // Identifies what a panel was produced for; when it no longer matches, the panel is
+  // marked out of date. The keep/skip checkboxes are excluded: the preview re-renders for them.
+  const ddlSettingsKey = JSON.stringify(ddlPayload())
+  const ddlMeta = () => ({ category: ddlCategory, tableCount: tableNames.length })
+
   const generateDdl = async () => {
-    setDdlLoading(true); setDdlApplyResult(null); setDdlError(null)
+    setDdlLoading(true); setDdlError(null)
+    const settingsKey = ddlSettingsKey, meta = ddlMeta()
     try {
       const res = await apiFetch('/api/metadata/generate-ddl', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(ddlPayload()) })
+        body: JSON.stringify(ddlPayload({ include_uc_state: true })) })
       const j = await res.json().catch(() => ({}))
       if (!res.ok) { setDdlError(errMsg(j.detail || `Request failed (${res.status})`)); return }
-      const volNote = j.volume_path ? `\n-- Saved to: ${j.volume_path}` : ''
-      setDdlSql((j.sql || '') + volNote)
+      setDdlPreview({
+        sql: j.sql || '', statements: j.statements || [], statementInfo: j.statement_info || null,
+        ucCheckedAt: j.uc_checked_at || null, ucCheckError: j.uc_check_error || null,
+        volumePath: j.volume_path || null, warnings: j.warnings || null,
+        generatedAt: new Date().toISOString(), settingsKey, meta,
+      })
     } catch (e) { setDdlError(e.message || 'Network error') }
     finally { setDdlLoading(false) }
   }
@@ -605,27 +619,92 @@ function ReviewEditor() {
     } else {
       if (!confirm('Apply DDL changes to your catalog? This modifies table/column metadata.')) return
     }
-    setDdlLoading(true); setDdlApplyResult(null); setDdlError(null)
+    setDdlLoading(true)
+    const settingsKey = ddlSettingsKey, meta = ddlMeta(), appliedAt = new Date().toISOString()
     try {
       const qs = new URLSearchParams({
         conflict_mode: skipExisting ? 'skip_existing' : 'overwrite',
         certified_policy,
       }).toString()
-      const res = await apiFetch(`/api/metadata/apply-ddl?${qs}`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      // Start the apply in the background, then poll for progress: large applies (hundreds of
+      // column comments) take minutes and would otherwise outlive the HTTP request (502).
+      const res = await apiFetch(`/api/metadata/apply-ddl/start?${qs}`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(ddlPayload()) })
       const j = await res.json().catch(() => ({}))
-      if (!res.ok) { setDdlApplyResult({ ok: false, detail: errMsg(j.detail || `Request failed (${res.status})`) }); return }
-      const hasErrors = j.errors && j.errors.length > 0
-      setDdlApplyResult({
-        ok: !hasErrors, applied: j.applied || 0,
-        errors: hasErrors ? j.errors : null,
-        skipped: j.skipped || null, blocked: j.blocked || null,
-      })
-      // Keep the comparison view honest after a write.
-      if (compareUc) loadUcCurrent(reviewData.map(t => t.table_name))
-    } catch (e) { setDdlApplyResult({ ok: false, detail: e.message || 'Network error' }) }
+      if (!res.ok) { setDdlApplyResult({ ok: false, detail: errMsg(j.detail || `Request failed (${res.status})`), settingsKey, meta, appliedAt }); return }
+      const base = { settingsKey, meta, appliedAt }
+      setDdlApplyResult({ ...base, running: true, total: j.total || 0, done: 0,
+        skippedCount: j.skipped_count || 0, blockedCount: j.blocked_count || 0 })
+      const final = await pollApplyTask(j.task_id, base)
+      if (final === 'done' && compareUc) loadUcCurrent(reviewData.map(t => t.table_name))   // keep the comparison honest
+    } catch (e) { setDdlApplyResult({ ok: false, detail: e.message || 'Network error', settingsKey, meta, appliedAt }) }
     finally { setDdlLoading(false) }
   }
+  // Poll a background apply until it finishes, updating the Apply results panel as it goes.
+  // Returns 'done', 'error' or 'lost'. A few transient poll failures are tolerated.
+  const applyPollRef = useRef(0)
+  const pollApplyTask = async (taskId, base) => {
+    const myPoll = ++applyPollRef.current
+    let misses = 0
+    while (myPoll === applyPollRef.current) {
+      await new Promise(r => setTimeout(r, 2000))
+      let st
+      try {
+        const r = await apiFetch(`/api/metadata/apply-ddl/status/${taskId}`)
+        if (r.status === 404) {
+          setDdlApplyResult({ ...base, ok: false, detail: 'Lost track of this apply (the app may have restarted). Statements may still have been written. Check the table in Catalog Explorer.' })
+          return 'lost'
+        }
+        if (!r.ok) throw new Error(`status ${r.status}`)
+        st = await r.json()
+        misses = 0
+      } catch {
+        if (++misses >= 5) {
+          setDdlApplyResult({ ...base, ok: false, detail: 'Lost contact with the apply. It may still be running. Check the table in Catalog Explorer.' })
+          return 'lost'
+        }
+        continue
+      }
+      if (st.status === 'running') {
+        setDdlApplyResult(prev => ({ ...(prev || base), running: true, total: st.total || 0, done: st.done || 0,
+          skippedCount: st.skipped_count || 0, blockedCount: st.blocked_count || 0 }))
+        continue
+      }
+      if (st.status === 'error') {
+        setDdlApplyResult({ ...base, ok: false, detail: errMsg(st.error || 'Apply failed') })
+        return 'error'
+      }
+      const hasErrors = st.errors && st.errors.length > 0
+      setDdlApplyResult({
+        ...base, ok: !hasErrors, applied: st.applied || 0,
+        errors: hasErrors ? st.errors : null,
+        skipped: st.skipped || null, blocked: st.blocked || null,
+        log: st.log || [], logOmitted: st.log_omitted || 0, warnings: st.warnings || null,
+      })
+      return 'done'
+    }
+    return 'cancelled'
+  }
+  // Stop polling if the page unmounts.
+  useEffect(() => () => { applyPollRef.current += 1 }, [])
+
+  // Jumping between the review grid and Export & Apply: on wide tables the grid is very
+  // long. A floating "Export & Apply" pill shows only while neither the results bar nor
+  // the Export & Apply section is on screen.
+  const resultsTopRef = useRef(null)
+  const exportApplyRef = useRef(null)
+  const [showJumpPill, setShowJumpPill] = useState(false)
+  const scrollToRef = (ref) => ref.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  useEffect(() => {
+    if (!reviewData.length || typeof IntersectionObserver === 'undefined') { setShowJumpPill(false); return }
+    const visible = new Map()
+    const obs = new IntersectionObserver(entries => {
+      for (const e of entries) visible.set(e.target, e.isIntersecting)
+      setShowJumpPill(![...visible.values()].some(Boolean))
+    })
+    for (const r of [resultsTopRef, exportApplyRef]) if (r.current) { visible.set(r.current, true); obs.observe(r.current) }
+    return () => obs.disconnect()
+  }, [reviewData.length])
   const publishGovernedTags = async () => {
     if (!confirm(
       'Publish governed domain tags to Unity Catalog? This writes ONE native governed tag per '
@@ -1104,7 +1183,7 @@ function ReviewEditor() {
 
       {/* Result Filters */}
       {reviewData.length > 0 && (
-        <div className="card p-3 flex flex-wrap items-center gap-3">
+        <div ref={resultsTopRef} className="card p-3 flex flex-wrap items-center gap-3 scroll-mt-4">
           <input value={resultFilter} onChange={e => setResultFilter(e.target.value)}
             placeholder="Search tables..." className={inp + ' !w-56 !py-1.5 !text-xs'} aria-label="Filter loaded tables by name" />
           {resultSchemas.length > 1 && (
@@ -1125,6 +1204,10 @@ function ReviewEditor() {
             else { const exp = { ...expanded }; visibleReview.forEach(t => { exp[t.table_name] = true }); setExpanded(exp) }
           }} className="text-xs text-blue-600 dark:text-blue-400 hover:underline">
             {visibleReview.every(t => expanded[t.table_name]) ? 'Collapse All' : 'Expand All'}
+          </button>
+          <button onClick={() => scrollToRef(exportApplyRef)}
+            className="px-3 py-1 rounded-full border border-dbx-teal text-dbx-teal text-xs font-medium hover:bg-dbx-teal/10 dark:text-dbx-teal-light dark:border-dbx-teal-light" aria-label="Jump to the Export and Apply section">
+            Jump to Export &amp; Apply ↓
           </button>
           {show('comments') && (
             <label className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 cursor-pointer select-none"
@@ -1927,12 +2010,28 @@ function ReviewEditor() {
         </div>
       )}
 
+      {/* Floating shortcut to Export & Apply while scrolled into a long review grid. */}
+      {showJumpPill && (
+        <button onClick={() => scrollToRef(exportApplyRef)}
+          className="fixed bottom-6 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-full shadow-lg bg-dbx-teal text-white text-sm font-medium hover:bg-teal-700"
+          aria-label="Jump to the Export and Apply section">
+          ↓ Export &amp; Apply
+        </button>
+      )}
+
       {/* Export bar */}
       {reviewData.length > 0 && (
-        <div className="card p-5 space-y-3">
-          <h3 className="text-sm font-semibold text-slate-700 dark:text-slate-200">Export & Apply</h3>
+        <div ref={exportApplyRef} className="card p-5 space-y-3 scroll-mt-4">
+          <div className="flex items-center justify-between gap-3">
+            <h3 className="text-sm font-semibold text-slate-700 dark:text-slate-200">Export & Apply</h3>
+            <button onClick={() => scrollToRef(resultsTopRef)}
+              className="px-3 py-1 rounded-full border border-dbx-teal text-dbx-teal text-xs font-medium hover:bg-dbx-teal/10 dark:text-dbx-teal-light dark:border-dbx-teal-light" aria-label="Back to the review results">
+              ↑ Back to results
+            </button>
+          </div>
+          <p className="text-[11px] font-medium uppercase tracking-wide text-slate-400 dark:text-slate-500">Write to Unity Catalog</p>
           <div className="flex flex-wrap items-center gap-3">
-            <select value={ddlCategory} onChange={e => { setDdlCategory(e.target.value); setDdlSql(''); setDdlApplyResult(null) }}
+            <select value={ddlCategory} onChange={e => setDdlCategory(e.target.value)} aria-label="What to generate"
               className="border border-slate-300 dark:border-dbx-navy-400/40 rounded-lg px-3 py-1.5 text-sm bg-white dark:bg-dbx-navy/60 dark:text-slate-200">
               <option value="comments">Comments</option>
               <option value="domain">Domain Tags</option>
@@ -1976,6 +2075,9 @@ function ReviewEditor() {
               </span>
             )}
             <span className="text-[10px] text-slate-400 dark:text-slate-500" title="Apply DDL will execute ALTER TABLE / COMMENT ON statements against your Unity Catalog tables">Apply writes comments and tags to your tables</span>
+          </div>
+          <p className="text-[11px] font-medium uppercase tracking-wide text-slate-400 dark:text-slate-500 pt-1">Review files &amp; other actions</p>
+          <div className="flex flex-wrap items-center gap-3">
             {govTags.enabled && (
               <button onClick={publishGovernedTags} disabled={govBusy}
                 title={`Publish the domain as the native UC governed tag "${govTags.key}" (value = domain or domain/subdomain) so tables join UC Domains / the semantic layer. Separate from the ungoverned Domain Tags above; those are unchanged.`}
@@ -1983,7 +2085,6 @@ function ReviewEditor() {
                 {govBusy ? 'Publishing…' : 'Publish governed tags'}
               </button>
             )}
-            <span className="border-l border-slate-300 dark:border-dbx-navy-400/40 h-6" />
             <button onClick={() => exportVolume('tsv')} disabled={exportLoading} className="px-4 py-1.5 bg-dbx-oat dark:bg-dbx-navy-500 text-slate-700 dark:text-slate-200 rounded-lg text-sm font-medium hover:bg-dbx-oat-dark dark:hover:bg-dbx-navy-400 disabled:opacity-50">Export TSV</button>
             <button onClick={() => exportVolume('excel')} disabled={exportLoading} className="px-4 py-1.5 bg-dbx-oat dark:bg-dbx-navy-500 text-slate-700 dark:text-slate-200 rounded-lg text-sm font-medium hover:bg-dbx-oat-dark dark:hover:bg-dbx-navy-400 disabled:opacity-50">Export Excel</button>
             <span className="border-l border-slate-300 h-6" />
@@ -1993,7 +2094,7 @@ function ReviewEditor() {
               <input type="file" accept=".tsv,.xlsx,.xls" onChange={importUpload} className="hidden" />
             </label>
           </div>
-          {ddlError && <p className="text-sm text-red-600">{ddlError}</p>}
+          {/* Results of the export / import / governed-tag buttons (not DDL). */}
           {govResult && (govResult.error
             ? <p className="text-sm text-red-600">{govResult.error}</p>
             : govResult.status === 'noop'
@@ -2004,45 +2105,22 @@ function ReviewEditor() {
                   {govResult.capability_missing && <span className="text-amber-700 dark:text-amber-300"> {govResult.hint}</span>}
                 </p>
           )}
-          {ddlApplyResult && (ddlApplyResult.detail
-            ? <p className="text-sm text-red-600">{ddlApplyResult.detail}</p>
-            : <div className="space-y-2">
-                <p className={`text-sm ${ddlApplyResult.ok ? 'text-green-600' : 'text-amber-700'}`}>
-                  Applied {ddlApplyResult.applied} statement(s){ddlApplyResult.errors ? ` of ${ddlApplyResult.applied + ddlApplyResult.errors.length}` : ''}.
-                </p>
-                {ddlApplyResult.blocked?.length > 0 && (
-                  <p className="text-sm text-emerald-700 dark:text-emerald-300">
-                    Left the comments/tags on {ddlApplyResult.blocked.length} certified object(s) untouched{certifiedPolicy === 'warn' ? '. Uncheck “Skip applying to certified assets” to overwrite them.' : ' (policy: block).'}
-                  </p>
-                )}
-                {ddlApplyResult.skipped?.length > 0 && (
-                  <p className="text-sm text-slate-500 dark:text-slate-400">
-                    Kept {ddlApplyResult.skipped.length} existing comment(s) (nothing overwritten).
-                  </p>
-                )}
-                {ddlApplyResult.errors?.map((e, i) => (
-                  <div key={i} className="text-xs bg-red-50 border border-red-200 rounded p-2">
-                    <p className="text-red-700 font-mono truncate">{e.statement}</p>
-                    <p className="text-red-600 mt-1">{e.error}</p>
-                    {e.governed_tag && (
-                      <p className="text-amber-700 mt-1 font-medium">{e.hint}</p>
-                    )}
-                  </div>
-                ))}
-              </div>
-          )}
           {exportResult && (exportResult.ok
             ? <p className="text-sm text-green-600">Exported {exportResult.rows} rows to <span className="font-mono text-xs">{exportResult.path}</span></p>
             : <p className="text-sm text-red-600">{errMsg(exportResult.detail)}</p>)}
           {importResult && (importResult.ok
             ? <p className="text-sm text-green-600">Imported {importResult.total_rows} rows: {importResult.tables_updated} tables, {importResult.columns_updated} columns updated{importResult.skipped ? `, ${importResult.skipped} skipped` : ''}{importResult.saved_to ? ` (saved to ${importResult.saved_to})` : ''}</p>
             : <p className="text-sm text-red-600">Import failed: {errMsg(importResult.detail)}</p>)}
-          {ddlSql && (
-            <div className="relative">
-              <pre className="text-xs text-slate-800 dark:text-slate-200 bg-dbx-oat dark:bg-dbx-navy-600 border border-slate-200 dark:border-dbx-navy-400/30 rounded-lg p-3 overflow-auto max-h-64 whitespace-pre-wrap">{ddlSql}</pre>
-              <button onClick={() => navigator.clipboard.writeText(ddlSql)} className="absolute top-2 right-2 px-2 py-1 bg-dbx-oat-light dark:bg-dbx-navy-500 border border-slate-200 dark:border-dbx-navy-400/30 rounded text-xs text-slate-700 dark:text-slate-200 hover:bg-dbx-oat dark:hover:bg-dbx-navy-400">Copy</button>
-            </div>
+
+          {/* DDL outputs: two separate, labelled panels (stacked), one per action. */}
+          {ddlError && (
+            <p className="text-sm text-red-600 dark:text-red-400" role="alert">Generate DDL failed: {ddlError}</p>
           )}
+          <DdlPreviewPanel preview={ddlPreview} skipExisting={skipExisting}
+            blockCertified={blocksCertified(certifiedPolicy, skipCertified)}
+            stale={!!ddlPreview && ddlPreview.settingsKey !== ddlSettingsKey} />
+          <ApplyResultsPanel result={ddlApplyResult} certifiedPolicy={certifiedPolicy}
+            stale={!!ddlApplyResult && ddlApplyResult.settingsKey !== ddlSettingsKey} />
         </div>
       )}
 
