@@ -3054,17 +3054,22 @@ def _apply_column_comments_batched(spark, col_comments: dict, on_failure) -> int
 
 
 def _can_batch_ddl() -> bool:
-    """Return True if the runtime supports multi-column ALTER COLUMN in one clause (DBR >= 16.3)."""
-    dbr = os.environ.get("DATABRICKS_RUNTIME_VERSION")
-    if dbr is None:
-        # Serverless and Databricks Apps don't set DATABRICKS_RUNTIME_VERSION;
-        # both run on modern infra that supports batched ALTER COLUMN.
-        return True
-    try:
-        return float(dbr) >= 16.3
-    except (ValueError, TypeError):
-        return False  # e.g. client.1.13 — do not assume batch support
+    """Whether to try batching column comments into one ALTER TABLE ... ALTER COLUMN.
 
+    Batch unless the runtime is positively known to be older than DBR 16.3 (the first version
+    with multi-column ALTER COLUMN). Serverless reports DATABRICKS_RUNTIME_VERSION as
+    ``client.N.M`` and Databricks Apps don't set it; both now try the batch, because a failed
+    batch is retried column by column (see _apply_column_comments_batched), so the worst case
+    is today's one-statement-per-column behaviour. Versions are compared as (major, minor), so
+    e.g. 16.10 counts as newer than 16.3.
+    """
+    dbr = os.environ.get("DATABRICKS_RUNTIME_VERSION")
+    if not dbr:
+        return True
+    m = re.match(r"^(\d+)\.(\d+)", dbr.strip())
+    if not m:
+        return True  # e.g. client.2.5 (serverless): try the batch; the fallback covers failure
+    return (int(m.group(1)), int(m.group(2))) >= (16, 3)
 
 def apply_comment_ddl(df: DataFrame, config: MetadataConfig) -> dict:
     """
