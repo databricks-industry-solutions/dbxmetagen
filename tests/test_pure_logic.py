@@ -1319,3 +1319,68 @@ class TestFanoutDetectionRegexes:
 
     def test_non_nested_passes(self):
         assert _NESTED_AGG_RE_TEST.search("SUM(amount) / COUNT(*)") is None
+
+
+# ---------------------------------------------------------------------------
+# processing._apply_column_comments_batched: chunked job-side comment apply with
+# per-column retry when a batched statement fails
+# ---------------------------------------------------------------------------
+from dbxmetagen import processing as _proc_mod
+from dbxmetagen.processing import _apply_column_comments_batched
+
+
+class _FakeSpark:
+    def __init__(self, fail_if=None):
+        self.ran = []
+        self.fail_if = fail_if or (lambda sql: False)
+
+    def sql(self, sql):
+        self.ran.append(sql)
+        if self.fail_if(sql):
+            raise RuntimeError(f"[UNRESOLVED_COLUMN] cannot resolve in: {sql[:40]}")
+
+
+def _items(table, cols):
+    return [(c, f"desc {c}", f'COMMENT ON COLUMN {table}.`{c}` IS "desc {c}";') for c in cols]
+
+
+class TestApplyColumnCommentsBatched:
+    def test_one_statement_per_table(self):
+        spark = _FakeSpark()
+        failures = []
+        n = _apply_column_comments_batched(
+            spark, {"c.s.t": _items("c.s.t", ["a", "b", "c"])}, lambda d, e: failures.append(d))
+        assert n == 3 and failures == []
+        assert spark.ran == ['ALTER TABLE c.s.t ALTER COLUMN `a` COMMENT "desc a", `b` COMMENT "desc b", `c` COMMENT "desc c"']
+
+    def test_chunks_wide_tables(self, monkeypatch):
+        monkeypatch.setattr(_proc_mod, "_COMMENT_BATCH_SIZE", 2)
+        spark = _FakeSpark()
+        n = _apply_column_comments_batched(spark, {"t": _items("t", ["a", "b", "c", "d", "e"])}, lambda d, e: None)
+        assert n == 5
+        assert [s.startswith("ALTER TABLE") for s in spark.ran] == [True, True, False]   # 2 + 2 + 1 single
+
+    def test_failed_batch_retries_each_column(self):
+        """One dropped column used to fail the whole table; now only that column fails."""
+        spark = _FakeSpark(fail_if=lambda sql: "zz_dropped" in sql)
+        failures = []
+        n = _apply_column_comments_batched(
+            spark, {"t": _items("t", ["a", "zz_dropped", "b"])}, lambda d, e: failures.append((d, str(e))))
+        assert n == 2
+        assert len(failures) == 1 and "`zz_dropped`" in failures[0][0] and "UNRESOLVED_COLUMN" in failures[0][1]
+        assert spark.ran[0].startswith("ALTER TABLE")                      # batch attempted first
+        assert [s for s in spark.ran[1:]] == [i[2] for i in _items("t", ["a", "zz_dropped", "b"])]  # then originals
+
+    def test_duplicate_columns_go_one_by_one(self):
+        spark = _FakeSpark()
+        items = [("a", "v1", "ddl a v1"), ("A", "v2", "ddl a v2")]
+        assert _apply_column_comments_batched(spark, {"t": items}, lambda d, e: None) == 2
+        assert spark.ran == ["ddl a v1", "ddl a v2"]
+
+    def test_failure_in_one_table_does_not_affect_another(self):
+        spark = _FakeSpark(fail_if=lambda sql: "bad_tbl" in sql)
+        failures = []
+        n = _apply_column_comments_batched(
+            spark, {"good_tbl": _items("good_tbl", ["a", "b"]), "bad_tbl": _items("bad_tbl", ["x", "y"])},
+            lambda d, e: failures.append(d))
+        assert n == 2 and len(failures) == 2
