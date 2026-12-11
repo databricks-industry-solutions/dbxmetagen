@@ -1077,9 +1077,19 @@ class TestCanBatchDdl:
         with patch.dict("os.environ", {"DATABRICKS_RUNTIME_VERSION": "15.4"}):
             assert _can_batch_ddl() is False
 
-    def test_client_runtime_string_disallows(self):
-        with patch.dict("os.environ", {"DATABRICKS_RUNTIME_VERSION": "client.1.13"}):
+    def test_serverless_client_runtime_tries_batch(self):
+        """Serverless reports client.N.M; it now tries the batch (failures retry per column)."""
+        for v in ("client.1.13", "client.2.5"):
+            with patch.dict("os.environ", {"DATABRICKS_RUNTIME_VERSION": v}):
+                assert _can_batch_ddl() is True
+
+    def test_versions_compare_numerically_not_as_decimals(self):
+        with patch.dict("os.environ", {"DATABRICKS_RUNTIME_VERSION": "16.10"}):
+            assert _can_batch_ddl() is True        # float("16.10") == 16.1 would say no
+        with patch.dict("os.environ", {"DATABRICKS_RUNTIME_VERSION": "16.2"}):
             assert _can_batch_ddl() is False
+        with patch.dict("os.environ", {"DATABRICKS_RUNTIME_VERSION": "17.3.x-cpu-ml-scala2.13"}):
+            assert _can_batch_ddl() is True
 
 
 # ---------------------------------------------------------------------------
