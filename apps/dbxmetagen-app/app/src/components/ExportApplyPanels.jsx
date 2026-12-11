@@ -1,7 +1,11 @@
 import React, { useState } from 'react'
 import { previewRows, applySummary } from './exportApply'
 
-const CATEGORY_LABEL = { comments: 'Comments', domain: 'Domain tags', sensitivity: 'Sensitivity tags' }
+const CATEGORY_LABEL = { comments: 'Comments', domain: 'Domain tags', sensitivity: 'Sensitivity tags',
+  ontology: 'Ontology tags', fk: 'Foreign keys' }
+// Section names returned by the backend for each statement.
+export const SECTION_LABEL = { ...CATEGORY_LABEL, fk_tags: 'Foreign keys (tags)', fk_constraints: 'Foreign keys (constraints)',
+  geo: 'Geo tags', metric_views: 'Metric views' }
 
 function fmtTime(t) {
   if (!t) return ''
@@ -10,9 +14,10 @@ function fmtTime(t) {
 
 function scopeLabel(meta) {
   if (!meta) return ''
-  const cat = CATEGORY_LABEL[meta.category] || meta.category
+  const types = meta.types || (meta.category ? [meta.category] : [])
+  const cat = types.map(t => CATEGORY_LABEL[t] || t).join(', ') || 'Nothing selected'
   const n = meta.tableCount
-  return `${cat} · ${n} table${n === 1 ? '' : 's'}`
+  return [cat, `${n} table${n === 1 ? '' : 's'}`, meta.target ? `target ${meta.target}` : null].filter(Boolean).join(' · ')
 }
 
 // A labelled output area, in the style of a notebook cell's separate output sections:
@@ -54,7 +59,14 @@ export function DdlPreviewPanel({ preview, skipExisting, blockCertified, stale }
   const [copied, setCopied] = useState(false)
   if (!preview) return null
   const { rows, counts } = previewRows(preview.statements, preview.statementInfo, skipExisting, blockCertified)
+  const sections = preview.statementSections || []
   const toRun = rows.filter(r => r.outcome === 'apply').map(r => r.statement)
+  const download = () => {
+    const blob = new Blob([preview.sql || toRun.join('\n')], { type: 'text/sql' })
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(blob); a.download = `ddl_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '')}.sql`
+    a.click(); URL.revokeObjectURL(a.href)
+  }
   const copy = () => {
     navigator.clipboard.writeText(toRun.join('\n'))
     setCopied(true); setTimeout(() => setCopied(false), 1500)
@@ -68,6 +80,12 @@ export function DdlPreviewPanel({ preview, skipExisting, blockCertified, stale }
       right={
         <div className="flex items-center gap-3">
           <span className="text-xs text-slate-500 dark:text-slate-400">{summary}</span>
+          {rows.length > 0 && (
+            <button onClick={download} className="px-2 py-1 bg-white dark:bg-dbx-navy-500 border border-slate-200 dark:border-dbx-navy-400/30 rounded text-xs text-slate-700 dark:text-slate-200 hover:bg-dbx-oat dark:hover:bg-dbx-navy-400"
+              title="Downloads the full generated script, grouped by type (all statements, including ones that would be skipped)">
+              Download .sql
+            </button>
+          )}
           {toRun.length > 0 && (
             <button onClick={copy} className="px-2 py-1 bg-white dark:bg-dbx-navy-500 border border-slate-200 dark:border-dbx-navy-400/30 rounded text-xs text-slate-700 dark:text-slate-200 hover:bg-dbx-oat dark:hover:bg-dbx-navy-400"
               title="Copies only the statements that would run with the current settings">
@@ -91,7 +109,13 @@ export function DdlPreviewPanel({ preview, skipExisting, blockCertified, stale }
         : (
           <div className="text-xs font-mono bg-dbx-oat dark:bg-dbx-navy-600 border border-slate-200 dark:border-dbx-navy-400/30 rounded-lg p-3 overflow-auto max-h-64 space-y-0.5">
             {rows.map((r, i) => (
-              <div key={i} className={`whitespace-pre-wrap break-words ${r.outcome === 'apply' ? 'text-slate-800 dark:text-slate-200' : 'text-slate-400 dark:text-slate-500 line-through decoration-slate-300'}`}>
+              <React.Fragment key={i}>
+              {sections[i] && sections[i] !== sections[i - 1] && (
+                <div className={`font-sans text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 ${i > 0 ? 'pt-2' : ''}`}>
+                  {SECTION_LABEL[sections[i]] || sections[i]} · {sections.filter(x => x === sections[i]).length}
+                </div>
+              )}
+              <div className={`whitespace-pre-wrap break-words ${r.outcome === 'apply' ? 'text-slate-800 dark:text-slate-200' : 'text-slate-400 dark:text-slate-500 line-through decoration-slate-300'}`}>
                 {r.statement}
                 {OUTCOME_TAG[r.outcome] && (
                   <span className={`ml-2 inline-block no-underline font-sans text-[10px] px-1.5 py-0.5 rounded ${OUTCOME_TAG[r.outcome].cls}`} style={{ textDecoration: 'none' }}>
@@ -99,6 +123,7 @@ export function DdlPreviewPanel({ preview, skipExisting, blockCertified, stale }
                   </span>
                 )}
               </div>
+              </React.Fragment>
             ))}
           </div>
         )}
@@ -184,6 +209,30 @@ export function ApplyResultsPanel({ result, certifiedPolicy, stale }) {
         {chip(counts.blocked, 'certified skipped', 'bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300')}
         {chip(counts.error, counts.error === 1 ? 'error' : 'errors', counts.error ? 'bg-red-50 text-red-700 dark:bg-red-900/30 dark:text-red-300' : 'bg-slate-100 text-slate-500 dark:bg-dbx-navy-400/30 dark:text-slate-400')}
       </div>
+      {(() => {
+        const bySection = {}
+        for (const e of log) if (e.section) {
+          const b = (bySection[e.section] ||= { applied: 0, skipped: 0, blocked: 0, error: 0 })
+          if (e.outcome in b) b[e.outcome] += 1
+        }
+        const names = Object.keys(bySection)
+        if (names.length < 2) return null
+        return (
+          <table className="text-xs">
+            <tbody>
+              {names.map(n => (
+                <tr key={n}>
+                  <td className="pr-4 py-0.5 font-medium text-slate-600 dark:text-slate-300">{SECTION_LABEL[n] || n}</td>
+                  <td className="pr-3 text-emerald-700 dark:text-emerald-300">{bySection[n].applied} applied</td>
+                  <td className="pr-3 text-slate-500 dark:text-slate-400">{bySection[n].skipped} kept</td>
+                  <td className="pr-3 text-emerald-700 dark:text-emerald-300">{bySection[n].blocked} certified</td>
+                  <td className={bySection[n].error ? 'text-red-600 dark:text-red-400' : 'text-slate-400'}>{bySection[n].error} errors</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )
+      })()}
       {counts.blocked > 0 && certifiedPolicy === 'warn' && (
         <p className="text-xs text-emerald-700 dark:text-emerald-300">Uncheck “Skip applying to certified assets” to overwrite certified comments/tags.</p>
       )}
@@ -199,12 +248,13 @@ export function ApplyResultsPanel({ result, certifiedPolicy, stale }) {
         <div className="text-xs border border-slate-200 dark:border-dbx-navy-400/30 rounded-lg overflow-auto max-h-72">
           <table className="w-full">
             <thead className="sticky top-0 bg-dbx-oat-light dark:bg-dbx-navy-500 text-left text-slate-500 dark:text-slate-400">
-              <tr><th className="px-2 py-1 font-medium">Outcome</th><th className="px-2 py-1 font-medium">Object</th><th className="px-2 py-1 font-medium">Statement</th></tr>
+              <tr><th className="px-2 py-1 font-medium">Outcome</th>{log.some(e => e.section) && <th className="px-2 py-1 font-medium">Type</th>}<th className="px-2 py-1 font-medium">Object</th><th className="px-2 py-1 font-medium">Statement</th></tr>
             </thead>
             <tbody>
               {log.map((e, i) => (
                 <tr key={i} className="border-t border-slate-100 dark:border-dbx-navy-400/20 align-top">
                   <td className={`px-2 py-1 whitespace-nowrap ${LOG_CLS[e.outcome] || ''}`}>{LOG_ICON[e.outcome]} {LOG_LABEL[e.outcome] || e.outcome}</td>
+                  {log.some(x => x.section) && <td className="px-2 py-1 whitespace-nowrap text-slate-500 dark:text-slate-400">{SECTION_LABEL[e.section] || e.section || ''}</td>}
                   <td className="px-2 py-1 font-mono whitespace-nowrap text-slate-600 dark:text-slate-300">{e.object || '—'}</td>
                   <td className="px-2 py-1 font-mono text-slate-700 dark:text-slate-200 break-all">
                     {e.statement}

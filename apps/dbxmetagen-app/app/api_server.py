@@ -2620,7 +2620,7 @@ _APPLY_LOG_MAX = 2000
 
 def _build_apply_log(
     stmts: list[str], to_apply: list[str], errors: list[dict],
-    skipped: list[dict], blocked: list[dict],
+    skipped: list[dict], blocked: list[dict], sections: Optional[list[str]] = None,
 ) -> tuple[list[dict], int]:
     """One entry per generated statement: {statement, object, kind, outcome, error}.
 
@@ -2632,7 +2632,7 @@ def _build_apply_log(
     kept = {(x["object"], x["kind"]): "skipped" for x in skipped}
     kept.update({(x["object"], x["kind"]): "blocked" for x in blocked})
     entries: list[dict] = []
-    for s in stmts:
+    for idx, s in enumerate(stmts):
         clean = s.rstrip(";").strip()
         if not clean or clean.startswith("--"):
             continue
@@ -2644,8 +2644,11 @@ def _build_apply_log(
             outcome = "error" if err is not None else "applied"
         else:
             outcome, err = kept.get((obj, kind), "skipped"), None
-        entries.append({"statement": clean, "object": obj or None, "kind": kind,
-                        "outcome": outcome, "error": err})
+        entry = {"statement": clean, "object": obj or None, "kind": kind,
+                 "outcome": outcome, "error": err}
+        if sections is not None and idx < len(sections):
+            entry["section"] = sections[idx]
+        entries.append(entry)
     return entries[:_APPLY_LOG_MAX], max(len(entries) - _APPLY_LOG_MAX, 0)
 
 
@@ -2672,7 +2675,8 @@ _apply_ddl_tasks: TTLCache = TTLCache(maxsize=64, ttl=3600)
 
 
 def _run_apply_task(task_id: str, stmts: list[str], to_apply: list[str], skipped: list[dict],
-                    blocked: list[dict], warnings: list, batch: bool = True) -> None:
+                    blocked: list[dict], warnings: list, batch: bool = True,
+                    sections: Optional[list[str]] = None) -> None:
     """Background worker: run the statements, updating the task's progress as it goes."""
     task = _apply_ddl_tasks[task_id]
 
@@ -2681,7 +2685,7 @@ def _run_apply_task(task_id: str, stmts: list[str], to_apply: list[str], skipped
 
     try:
         applied, errors = _execute_stmts_batched(to_apply, batch=batch, on_progress=_advance)
-        log, log_omitted = _build_apply_log(stmts, to_apply, errors, skipped, blocked)
+        log, log_omitted = _build_apply_log(stmts, to_apply, errors, skipped, blocked, sections)
         task.update({
             "status": "done", "done": task.get("total", 0), "applied": applied,
             "errors": errors or None, "skipped": skipped or None, "blocked": blocked or None,
@@ -2962,6 +2966,9 @@ class DDLBundleBody(BaseModel):
     subdomain_tag_key: Optional[str] = None
     sensitivity_tag_key: Optional[str] = None
     geo_tag_key: Optional[str] = None
+    sensitivity_type_tag_key: Optional[str] = None
+    # Preview only: also return each statement's current UC state (see generate_ddl).
+    include_uc_state: Optional[bool] = False
 
 
 @app.post("/api/metadata/generate-ddl-bundle")
@@ -2986,6 +2993,7 @@ def generate_ddl_bundle(body: DDLBundleBody):
                 domain_tag_key=body.domain_tag_key,
                 subdomain_tag_key=body.subdomain_tag_key,
                 sensitivity_tag_key=body.sensitivity_tag_key,
+                sensitivity_type_tag_key=getattr(body, "sensitivity_type_tag_key", None),
             )
             core_out = generate_ddl(core_body)
             core_stmts = core_out.get("statements") or []
@@ -3066,14 +3074,65 @@ def generate_ddl_bundle(body: DDLBundleBody):
             logger.warning("Failed to write DDL bundle to volume: %s", e)
             vol_path = None
 
-    return {
+    flat_stmts, flat_sections = _flatten_sections(sections)
+    result = {
         "sql": sql,
         "sections": {k: v for k, v in sections.items() if v},
         "counts": {k: len(v) for k, v in sections.items()},
         "total_statements": total_count,
         "volume_path": vol_path,
         "warnings": warnings if warnings else None,
+        # Additive: the same statements in order, each with its section (type).
+        "statements": flat_stmts,
+        "statement_sections": flat_sections,
     }
+    if getattr(body, "include_uc_state", False) and flat_stmts:
+        from datetime import datetime, timezone
+        infos, check_error = _stmt_uc_state(flat_stmts)
+        result["statement_info"] = infos
+        result["uc_checked_at"] = datetime.now(timezone.utc).isoformat()
+        result["uc_check_error"] = check_error
+    return result
+
+
+def _flatten_sections(sections: dict[str, list[str]]) -> tuple[list[str], list[str]]:
+    """Bundle sections -> (statements in order, the section name of each)."""
+    stmts: list[str] = []
+    labels: list[str] = []
+    for name, sec_stmts in sections.items():
+        for st in sec_stmts or []:
+            stmts.append(st)
+            labels.append(name)
+    return stmts, labels
+
+
+@app.post("/api/metadata/apply-ddl-multi/start")
+def start_apply_ddl_multi(
+    body: DDLBundleBody, batch: bool = True,
+    conflict_mode: str = "overwrite", certified_policy: str = "block",
+):
+    """Start applying several metadata types (comments, domain, sensitivity, ontology, FK)
+    in the background, with the same policy as Export & Apply: UC is re-read now, "keep
+    existing" protects comments, certified assets are skipped per policy. Poll
+    /api/metadata/apply-ddl/status/{id}; log entries carry their section.
+
+    The older /api/metadata/apply-ddl-bundle endpoints are unchanged.
+    """
+    from datetime import datetime, timezone
+    body.include_uc_state = False
+    out = generate_ddl_bundle(body)
+    stmts, labels = out.get("statements") or [], out.get("statement_sections") or []
+    to_apply, skipped, blocked = _filter_stmts_by_policy(stmts, conflict_mode, certified_policy)
+    task_id = str(_uuid.uuid4())[:12]
+    _apply_ddl_tasks[task_id] = {
+        "status": "running", "total": _count_executable(to_apply), "done": 0,
+        "skipped_count": len(skipped), "blocked_count": len(blocked),
+        "started_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _spawn_with_obo(_run_apply_task, args=(task_id, stmts, to_apply, skipped, blocked,
+                                           out.get("warnings") or [], batch),
+                    kwargs={"sections": labels})
+    return {"task_id": task_id, **_apply_ddl_tasks[task_id]}
 
 
 _bundle_apply_tasks: TTLCache = TTLCache(maxsize=64, ttl=3600)

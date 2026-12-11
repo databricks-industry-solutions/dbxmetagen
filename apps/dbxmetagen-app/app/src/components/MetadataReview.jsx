@@ -269,21 +269,8 @@ function ReviewEditor() {
   const [volumeFilesError, setVolumeFilesError] = useState(null)
   const [ddlError, setDdlError] = useState(null)
 
-  // DDL bundle state
-  const [bundleTypes, setBundleTypes] = useState({
-    comments: false, domain: false, sensitivity: false, ontology: false,
-    fk: false,
-  })
+  // Export & Apply: FK mode and optional target catalog/schema (formerly the DDL Bundle section)
   const [fkMode, setFkMode] = useState('tags')
-  const [bundleSql, setBundleSql] = useState('')
-  const [bundleSections, setBundleSections] = useState(null)
-  const [bundleCounts, setBundleCounts] = useState(null)
-  const [bundleWarnings, setBundleWarnings] = useState(null)
-  const [bundleLoading, setBundleLoading] = useState(false)
-  const [bundleError, setBundleError] = useState(null)
-  const [bundleApplyResult, setBundleApplyResult] = useState(null)
-  const [bundleApplyProgress, setBundleApplyProgress] = useState(null)
-  const [bundleVolumePath, setBundleVolumePath] = useState(null)
   const [bundleTargetCatalog, setBundleTargetCatalog] = useState('')
   const [bundleTargetSchema, setBundleTargetSchema] = useState('')
   const [globalOntoApplying, setGlobalOntoApplying] = useState(false)
@@ -550,36 +537,45 @@ function ReviewEditor() {
   const paginatedReview = useMemo(() => pageSize === 0 ? visibleReview : visibleReview.slice(page * pageSize, (page + 1) * pageSize), [visibleReview, page, pageSize])
   useEffect(() => { setPage(0) }, [visibleReview.length, pageSize])
 
-  const [ddlCategory, setDdlCategory] = useState('comments')
+  // What Export & Apply writes. Comments only by default (same as the old dropdown's
+  // default); domain, sensitivity, ontology tags and FKs can be added (this replaces the
+  // separate DDL Bundle section).
+  const [writeTypes, setWriteTypes] = useState({ comments: true, domain: false, sensitivity: false, ontology: false, fk: false })
+  const [showWriteAdvanced, setShowWriteAdvanced] = useState(false)
   const [customDomainKey, setCustomDomainKey] = useState('')
   const [customSubdomainKey, setCustomSubdomainKey] = useState('')
   const [customSensitivityKey, setCustomSensitivityKey] = useState('')
   const [customSensitivityTypeKey, setCustomSensitivityTypeKey] = useState('')
 
+  const selectedWriteTypes = Object.entries(writeTypes).filter(([, on]) => on).map(([k]) => k)
   const ddlPayload = (extra = {}) => ({
-    scope: 'table', identifiers: tableNames, ddl_type: ddlCategory,
-    ...(ddlCategory === 'domain' && customDomainKey ? { domain_tag_key: customDomainKey } : {}),
-    ...(ddlCategory === 'domain' && customSubdomainKey ? { subdomain_tag_key: customSubdomainKey } : {}),
-    ...(ddlCategory === 'sensitivity' && customSensitivityKey ? { sensitivity_tag_key: customSensitivityKey } : {}),
-    ...(ddlCategory === 'sensitivity' && customSensitivityTypeKey ? { sensitivity_type_tag_key: customSensitivityTypeKey } : {}),
+    types: selectedWriteTypes, identifiers: tableNames, fk_mode: fkMode,
+    ...(writeTypes.domain && customDomainKey ? { domain_tag_key: customDomainKey } : {}),
+    ...(writeTypes.domain && customSubdomainKey ? { subdomain_tag_key: customSubdomainKey } : {}),
+    ...(writeTypes.sensitivity && customSensitivityKey ? { sensitivity_tag_key: customSensitivityKey } : {}),
+    ...(writeTypes.sensitivity && customSensitivityTypeKey ? { sensitivity_type_tag_key: customSensitivityTypeKey } : {}),
+    ...(bundleTargetCatalog ? { target_catalog: bundleTargetCatalog } : {}),
+    ...(bundleTargetSchema ? { target_schema: bundleTargetSchema } : {}),
     ...extra,
   })
 
   // Identifies what a panel was produced for; when it no longer matches, the panel is
   // marked out of date. The keep/skip checkboxes are excluded: the preview re-renders for them.
   const ddlSettingsKey = JSON.stringify(ddlPayload())
-  const ddlMeta = () => ({ category: ddlCategory, tableCount: tableNames.length })
+  const ddlMeta = () => ({ types: selectedWriteTypes, tableCount: tableNames.length,
+    target: bundleTargetCatalog || bundleTargetSchema ? `${bundleTargetCatalog || '(same catalog)'}.${bundleTargetSchema || '(same schema)'}` : null })
 
   const generateDdl = async () => {
     setDdlLoading(true); setDdlError(null)
     const settingsKey = ddlSettingsKey, meta = ddlMeta()
     try {
-      const res = await apiFetch('/api/metadata/generate-ddl', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      const res = await apiFetch('/api/metadata/generate-ddl-bundle', { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(ddlPayload({ include_uc_state: true })) })
       const j = await res.json().catch(() => ({}))
       if (!res.ok) { setDdlError(errMsg(j.detail || `Request failed (${res.status})`)); return }
       setDdlPreview({
-        sql: j.sql || '', statements: j.statements || [], statementInfo: j.statement_info || null,
+        sql: j.sql || '', statements: j.statements || [], statementSections: j.statement_sections || null,
+        statementInfo: j.statement_info || null,
         ucCheckedAt: j.uc_checked_at || null, ucCheckError: j.uc_check_error || null,
         volumePath: j.volume_path || null, warnings: j.warnings || null,
         generatedAt: new Date().toISOString(), settingsKey, meta,
@@ -628,7 +624,7 @@ function ReviewEditor() {
       }).toString()
       // Start the apply in the background, then poll for progress: large applies (hundreds of
       // column comments) take minutes and would otherwise outlive the HTTP request (502).
-      const res = await apiFetch(`/api/metadata/apply-ddl/start?${qs}`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      const res = await apiFetch(`/api/metadata/apply-ddl-multi/start?${qs}`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(ddlPayload()) })
       const j = await res.json().catch(() => ({}))
       if (!res.ok) { setDdlApplyResult({ ok: false, detail: errMsg(j.detail || `Request failed (${res.status})`), settingsKey, meta, appliedAt }); return }
@@ -739,79 +735,6 @@ function ReviewEditor() {
   }
 
   // DDL bundle handlers
-  const bundlePayload = () => {
-    const types = Object.entries(bundleTypes).filter(([, v]) => v).map(([k]) => k)
-    return {
-      types,
-      fk_mode: fkMode,
-      identifiers: tableNames.length > 0 ? tableNames : undefined,
-      ...(bundleTargetCatalog ? { target_catalog: bundleTargetCatalog } : {}),
-      ...(bundleTargetSchema ? { target_schema: bundleTargetSchema } : {}),
-    }
-  }
-  const generateBundle = async () => {
-    setBundleLoading(true); setBundleError(null); setBundleApplyResult(null); setBundleApplyProgress(null)
-    setBundleSql(''); setBundleSections(null); setBundleCounts(null); setBundleWarnings(null); setBundleVolumePath(null)
-    try {
-      const res = await apiFetch('/api/metadata/generate-ddl-bundle', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(bundlePayload()) })
-      const j = await res.json().catch(() => ({}))
-      if (!res.ok) { setBundleError(errMsg(j.detail || `Request failed (${res.status})`)); return }
-      setBundleSql(j.sql || '')
-      setBundleSections(j.sections || null)
-      setBundleCounts(j.counts || {})
-      setBundleWarnings(j.warnings || null)
-      setBundleVolumePath(j.volume_path || null)
-    } catch (e) { setBundleError(e.message || 'Network error') }
-    finally { setBundleLoading(false) }
-  }
-  const applyBundle = async () => {
-    if (!confirm('Apply all selected DDL types to your catalog? This modifies table/column metadata and may create views.')) return
-    setBundleLoading(true); setBundleError(null); setBundleApplyResult(null); setBundleApplyProgress(null)
-    try {
-      const payload = bundleSections
-        ? { sections: bundleSections }
-        : bundlePayload()
-      const endpoint = bundleSections
-        ? '/api/metadata/apply-ddl-bundle-sql'
-        : '/api/metadata/apply-ddl-bundle'
-      const res = await apiFetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
-      const j = await res.json().catch(() => ({}))
-      if (!res.ok) { setBundleApplyResult({ ok: false, detail: errMsg(j.detail || `Request failed (${res.status})`) }); return }
-      const taskId = j.task_id
-      if (!taskId) { setBundleApplyResult({ ok: false, detail: 'No task_id returned' }); return }
-      const poll = async () => {
-        for (let i = 0; i < 300; i++) {
-          await new Promise(r => setTimeout(r, 1500))
-          try {
-            const sr = await apiFetch(`/api/metadata/apply-ddl-bundle/status/${taskId}`)
-            const sj = await sr.json().catch(() => ({}))
-            setBundleApplyProgress(sj)
-            if (sj.status === 'done') {
-              setBundleApplyResult({ ok: (sj.total_errors || 0) === 0, applied: sj.total_applied, errors: sj.total_errors, results: sj.results })
-              setBundleVolumePath(sj.volume_path || null)
-              return
-            }
-            if (sj.status === 'error') {
-              setBundleApplyResult({ ok: false, detail: sj.error || 'Apply failed' })
-              return
-            }
-          } catch { /* retry */ }
-        }
-        setBundleApplyResult({ ok: false, detail: 'Apply timed out' })
-      }
-      await poll()
-    } catch (e) { setBundleApplyResult({ ok: false, detail: e.message || 'Network error' }) }
-    finally { setBundleLoading(false) }
-  }
-  const downloadBundleSql = () => {
-    if (!bundleSql) return
-    const blob = new Blob([bundleSql], { type: 'text/sql' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url; a.download = 'ddl_bundle.sql'; a.click()
-    URL.revokeObjectURL(url)
-  }
-
   const openVolumeBrowser = async () => {
     setShowVolumeBrowser(true)
     setVolumeFilesLoading(true)
@@ -1192,18 +1115,52 @@ function ReviewEditor() {
               Export the review data for the loaded tables (descriptions, domains and sensitivity classifications) to edit outside the app, then import it back.
               Importing updates the review data only. Use <strong>Generate &amp; Apply DDL</strong> to write the changes to Unity Catalog.
             </p>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+              Import accepts <strong>tab-separated (.tsv)</strong> or <strong>Excel (.xlsx)</strong> files in the same layout as Export. The easiest way to get one is to export, edit and re-import.
+            </p>
+            <details className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              <summary className="cursor-pointer select-none font-medium text-slate-600 dark:text-slate-300">File format</summary>
+              <ul className="mt-1 ml-4 list-disc space-y-0.5">
+                <li>Header row with these columns: <span className="font-mono">level, table_name, column_name, data_type, comment, domain, subdomain, has_pii, has_phi, classification, classification_type</span></li>
+                <li><span className="font-mono">level</span> is <span className="font-mono">table</span> or <span className="font-mono">column</span>. <span className="font-mono">table_name</span> is the full name (<span className="font-mono">catalog.schema.table</span>). Column rows also need <span className="font-mono">column_name</span>.</li>
+                <li>Table rows update <span className="font-mono">comment, domain, subdomain, has_pii, has_phi</span> (true/false). Column rows update <span className="font-mono">comment, classification, classification_type</span>.</li>
+                <li>Blank cells are left unchanged. <span className="font-mono">data_type</span> is ignored on import.</li>
+                <li>Imported rows are marked as reviewed, so later generation runs won't overwrite them.</li>
+                <li>Uploaded files are also saved to the volume under <span className="font-mono">reviewed_outputs/</span>. Import from Volume lists .tsv and .xlsx files in the output volume.</li>
+              </ul>
+            </details>
           </div>
           <div className="flex flex-wrap items-center gap-3">
-            <button onClick={() => exportVolume('tsv')} disabled={exportLoading || reviewData.length === 0} className="px-4 py-1.5 bg-dbx-oat dark:bg-dbx-navy-500 text-slate-700 dark:text-slate-200 rounded-lg text-sm font-medium hover:bg-dbx-oat-dark dark:hover:bg-dbx-navy-400 disabled:opacity-50">Export TSV</button>
-            <button onClick={() => exportVolume('excel')} disabled={exportLoading || reviewData.length === 0} className="px-4 py-1.5 bg-dbx-oat dark:bg-dbx-navy-500 text-slate-700 dark:text-slate-200 rounded-lg text-sm font-medium hover:bg-dbx-oat-dark dark:hover:bg-dbx-navy-400 disabled:opacity-50">Export Excel</button>
+            <span className="relative inline-block group">
+              <button onClick={() => exportVolume('tsv')} disabled={exportLoading || reviewData.length === 0}
+                aria-describedby={reviewData.length === 0 ? 'export-needs-tables' : undefined}
+                className="px-4 py-1.5 bg-dbx-oat dark:bg-dbx-navy-500 text-slate-700 dark:text-slate-200 rounded-lg text-sm font-medium hover:bg-dbx-oat-dark dark:hover:bg-dbx-navy-400 disabled:opacity-50 disabled:pointer-events-none">Export TSV</button>
+              {reviewData.length === 0 && (
+                <span role="tooltip" className="pointer-events-none absolute left-1/2 -translate-x-1/2 bottom-full mb-2 hidden group-hover:block whitespace-nowrap rounded-md bg-slate-800 dark:bg-slate-700 px-2.5 py-1.5 text-xs text-white shadow-lg z-20">
+                  Select tables above to export metadata info
+                  <span className="absolute left-1/2 -translate-x-1/2 top-full border-4 border-transparent border-t-slate-800 dark:border-t-slate-700" />
+                </span>
+              )}
+            </span>
+            <span className="relative inline-block group">
+              <button onClick={() => exportVolume('excel')} disabled={exportLoading || reviewData.length === 0}
+                aria-describedby={reviewData.length === 0 ? 'export-needs-tables' : undefined}
+                className="px-4 py-1.5 bg-dbx-oat dark:bg-dbx-navy-500 text-slate-700 dark:text-slate-200 rounded-lg text-sm font-medium hover:bg-dbx-oat-dark dark:hover:bg-dbx-navy-400 disabled:opacity-50 disabled:pointer-events-none">Export Excel</button>
+              {reviewData.length === 0 && (
+                <span role="tooltip" className="pointer-events-none absolute left-1/2 -translate-x-1/2 bottom-full mb-2 hidden group-hover:block whitespace-nowrap rounded-md bg-slate-800 dark:bg-slate-700 px-2.5 py-1.5 text-xs text-white shadow-lg z-20">
+                  Select tables above to export metadata info
+                  <span className="absolute left-1/2 -translate-x-1/2 top-full border-4 border-transparent border-t-slate-800 dark:border-t-slate-700" />
+                </span>
+              )}
+            </span>
             <span className="border-l border-slate-300 dark:border-dbx-navy-400/40 h-6" />
             <button onClick={openVolumeBrowser} disabled={importLoading} className="px-4 py-1.5 bg-slate-600 text-white rounded-lg text-sm font-medium hover:bg-slate-700 disabled:opacity-50">Import from Volume</button>
             <label className={`px-4 py-1.5 bg-slate-600 text-white rounded-lg text-sm font-medium hover:bg-slate-700 cursor-pointer ${importLoading ? 'opacity-50 pointer-events-none' : ''}`}>
               Upload File
-              <input type="file" accept=".tsv,.xlsx,.xls" onChange={importUpload} className="hidden" />
+              <input type="file" accept=".tsv,.xlsx" onChange={importUpload} className="hidden" />
             </label>
             {importLoading && <span className="text-sm text-slate-500 dark:text-slate-400">Importing…</span>}
-            {reviewData.length === 0 && <span className="text-xs text-slate-400 dark:text-slate-500">Load tables to export their review data. Import works any time.</span>}
+            {reviewData.length === 0 && <span id="export-needs-tables" className="text-xs text-slate-400 dark:text-slate-500">Load tables to export their review data. Import works any time.</span>}
           </div>
           {exportResult && (exportResult.ok
             ? <p className="text-sm text-green-600">Exported {exportResult.rows} rows to <span className="font-mono text-xs">{exportResult.path}</span></p>
@@ -2067,51 +2024,121 @@ function ReviewEditor() {
             </button>
           </div>
           <p className="text-[11px] font-medium uppercase tracking-wide text-slate-400 dark:text-slate-500">Write to Unity Catalog</p>
+          {/* 1. What to write: one or more metadata types. */}
+          <fieldset>
+            <legend className="text-xs font-medium text-slate-600 dark:text-slate-300 mb-1.5">What to write</legend>
+            <div className="flex flex-wrap gap-2">
+              {[
+                ['comments', 'Comments'], ['domain', 'Domain tags'], ['sensitivity', 'Sensitivity tags'],
+                ...(simplified ? [] : [['ontology', 'Ontology tags'], ['fk', 'Foreign keys']]),
+              ].map(([key, label]) => (
+                <label key={key} className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border cursor-pointer select-none transition-colors ${writeTypes[key] ? 'bg-dbx-teal/10 border-dbx-teal text-dbx-teal dark:bg-dbx-teal/20 dark:text-dbx-teal-light' : 'bg-white dark:bg-dbx-navy/60 border-slate-300 dark:border-dbx-navy-400/40 text-slate-600 dark:text-slate-400'}`}>
+                  <input type="checkbox" checked={!!writeTypes[key]} onChange={() => setWriteTypes(prev => ({ ...prev, [key]: !prev[key] }))} className="rounded" />
+                  {label}
+                </label>
+              ))}
+            </div>
+          </fieldset>
+
+          {/* 2. Options, grouped under the type they belong to. Only ticked types show a row. */}
+          {selectedWriteTypes.length > 0 && (
+            <div className="rounded-lg border border-slate-200 dark:border-dbx-navy-400/30 divide-y divide-slate-100 dark:divide-dbx-navy-400/20">
+              <p className="px-3 py-1.5 text-[11px] font-medium uppercase tracking-wide text-slate-400 dark:text-slate-500">Options for your selection</p>
+              {writeTypes.comments && (
+                <div className="flex flex-wrap items-center gap-3 px-3 py-2">
+                  <span className="w-36 shrink-0 text-xs font-semibold text-slate-600 dark:text-slate-300">Comments</span>
+                  <label className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none"
+                    title="Skip objects that already have a comment in Unity Catalog, preserving the existing one instead of overwriting it. Applies to comments only.">
+                    <input type="checkbox" checked={skipExisting} onChange={e => setSkipExisting(e.target.checked)} className="rounded" />
+                    Keep existing comments
+                  </label>
+                </div>
+              )}
+              {writeTypes.domain && (
+                <div className="flex flex-wrap items-center gap-3 px-3 py-2">
+                  <span className="w-36 shrink-0 text-xs font-semibold text-slate-600 dark:text-slate-300">Domain tags</span>
+                  <input value={customDomainKey} onChange={e => setCustomDomainKey(e.target.value)} placeholder="domain tag key (default: domain)" aria-label="Domain tag key"
+                    className="border border-slate-300 dark:border-dbx-navy-400/40 rounded px-2 py-1 text-xs bg-white dark:bg-dbx-navy/60 dark:text-slate-200 w-52" />
+                  <input value={customSubdomainKey} onChange={e => setCustomSubdomainKey(e.target.value)} placeholder="subdomain tag key (default: subdomain)" aria-label="Subdomain tag key"
+                    className="border border-slate-300 dark:border-dbx-navy-400/40 rounded px-2 py-1 text-xs bg-white dark:bg-dbx-navy/60 dark:text-slate-200 w-56" />
+                </div>
+              )}
+              {writeTypes.sensitivity && (
+                <div className="flex flex-wrap items-center gap-3 px-3 py-2">
+                  <span className="w-36 shrink-0 text-xs font-semibold text-slate-600 dark:text-slate-300">Sensitivity tags</span>
+                  <input value={customSensitivityKey} onChange={e => setCustomSensitivityKey(e.target.value)} placeholder="classification tag key (default: data_classification)" aria-label="Classification tag key"
+                    className="border border-slate-300 dark:border-dbx-navy-400/40 rounded px-2 py-1 text-xs bg-white dark:bg-dbx-navy/60 dark:text-slate-200 w-64" />
+                  <input value={customSensitivityTypeKey} onChange={e => setCustomSensitivityTypeKey(e.target.value)} placeholder="subclassification tag key (default: data_subclassification)" aria-label="Subclassification tag key"
+                    className="border border-slate-300 dark:border-dbx-navy-400/40 rounded px-2 py-1 text-xs bg-white dark:bg-dbx-navy/60 dark:text-slate-200 w-72" />
+                </div>
+              )}
+              {writeTypes.ontology && !simplified && (
+                <div className="flex flex-wrap items-center gap-3 px-3 py-2">
+                  <span className="w-36 shrink-0 text-xs font-semibold text-slate-600 dark:text-slate-300">Ontology tags</span>
+                  <span className="text-xs text-slate-400 dark:text-slate-500">No options</span>
+                </div>
+              )}
+              {writeTypes.fk && !simplified && (
+                <div className="flex flex-wrap items-center gap-3 px-3 py-2">
+                  <span className="w-36 shrink-0 text-xs font-semibold text-slate-600 dark:text-slate-300">Foreign keys</span>
+                  {[['tags', 'As tags (fk_references)'], ['constraints', 'As constraints (ADD CONSTRAINT)']].map(([mode, label]) => (
+                    <label key={mode} className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none">
+                      <input type="radio" name="fk-mode" checked={fkMode === mode} onChange={() => setFkMode(mode)} />
+                      {label}
+                    </label>
+                  ))}
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-3 px-3 py-2">
+                <span className="w-36 shrink-0 text-xs font-semibold text-slate-600 dark:text-slate-300">All selected</span>
+                {certifiedPolicy === 'warn' && (
+                  <label className="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none"
+                    title="Under the 'warn' policy, the comments/tags on certified assets are overwritten by default (you'll be warned first). Check this to leave them untouched: certified tables/columns are skipped. The asset and its certified status are never changed.">
+                    <input type="checkbox" checked={skipCertified} onChange={e => setSkipCertified(e.target.checked)} className="rounded" />
+                    Skip applying to certified assets
+                  </label>
+                )}
+                {certifiedPolicy === 'block' && (
+                  <span className="flex items-center gap-1.5 text-xs text-emerald-700 dark:text-emerald-300 select-none"
+                    title="Deployment policy certified_apply_policy=block: the comments/tags on certified assets are never overwritten and this cannot be overridden here. Uncertify an asset to let its comments/tags be updated.">
+                    <span className="px-1 py-0 rounded bg-emerald-100 dark:bg-emerald-900/40 font-medium">policy: block</span>
+                    Certified assets are protected
+                  </span>
+                )}
+                {certifiedPolicy !== 'warn' && certifiedPolicy !== 'block' && (
+                  <span className="text-xs text-slate-400 dark:text-slate-500">No options</span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* 3. Advanced: write the statements against a different catalog/schema. */}
+          {!simplified && (
+            <div>
+              <button onClick={() => setShowWriteAdvanced(v => !v)} aria-expanded={showWriteAdvanced}
+                className="text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200">
+                {showWriteAdvanced ? '▾' : '▸'} Advanced: write to a different catalog/schema
+                {(bundleTargetCatalog || bundleTargetSchema) && <span className="ml-2 px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300">target set</span>}
+              </button>
+              {showWriteAdvanced && (
+                <div className="mt-2 flex flex-wrap items-center gap-3 pl-4">
+                  <input value={bundleTargetCatalog} onChange={e => setBundleTargetCatalog(e.target.value)} placeholder="Target catalog (optional)" aria-label="Target catalog"
+                    className="border border-slate-300 dark:border-dbx-navy-400/40 rounded px-2 py-1 text-xs bg-white dark:bg-dbx-navy/60 dark:text-slate-200 w-56" />
+                  <input value={bundleTargetSchema} onChange={e => setBundleTargetSchema(e.target.value)} placeholder="Target schema (optional)" aria-label="Target schema"
+                    className="border border-slate-300 dark:border-dbx-navy-400/40 rounded px-2 py-1 text-xs bg-white dark:bg-dbx-navy/60 dark:text-slate-200 w-56" />
+                  <span className="text-[11px] text-slate-400 dark:text-slate-500">Rewrites every statement to these tables, e.g. to promote reviewed metadata from dev to prod. Applies to all selected types.</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 4. Actions. */}
           <div className="flex flex-wrap items-center gap-3">
-            <select value={ddlCategory} onChange={e => setDdlCategory(e.target.value)} aria-label="What to generate"
-              className="border border-slate-300 dark:border-dbx-navy-400/40 rounded-lg px-3 py-1.5 text-sm bg-white dark:bg-dbx-navy/60 dark:text-slate-200">
-              <option value="comments">Comments</option>
-              <option value="domain">Domain Tags</option>
-              <option value="sensitivity">Sensitivity Tags</option>
-            </select>
-            {ddlCategory === 'domain' && (
-              <>
-                <input value={customDomainKey} onChange={e => setCustomDomainKey(e.target.value)} placeholder="domain tag key (default: domain)"
-                  className="border border-slate-300 dark:border-dbx-navy-400/40 rounded px-2 py-1.5 text-sm w-52 bg-white dark:bg-dbx-navy/60 dark:text-slate-200" />
-                <input value={customSubdomainKey} onChange={e => setCustomSubdomainKey(e.target.value)} placeholder="subdomain tag key (default: subdomain)"
-                  className="border border-slate-300 dark:border-dbx-navy-400/40 rounded px-2 py-1.5 text-sm w-56 bg-white dark:bg-dbx-navy/60 dark:text-slate-200" />
-              </>
-            )}
-            {ddlCategory === 'sensitivity' && (
-              <>
-                <input value={customSensitivityKey} onChange={e => setCustomSensitivityKey(e.target.value)} placeholder="classification tag key (default: data_classification)"
-                  className="border border-slate-300 dark:border-dbx-navy-400/40 rounded px-2 py-1.5 text-sm w-64 bg-white dark:bg-dbx-navy/60 dark:text-slate-200" />
-                <input value={customSensitivityTypeKey} onChange={e => setCustomSensitivityTypeKey(e.target.value)} placeholder="subclassification tag key (default: data_subclassification)"
-                  className="border border-slate-300 dark:border-dbx-navy-400/40 rounded px-2 py-1.5 text-sm w-68 bg-white dark:bg-dbx-navy/60 dark:text-slate-200" />
-              </>
-            )}
-            <button onClick={generateDdl} disabled={ddlLoading} className="px-4 py-1.5 bg-dbx-oat dark:bg-dbx-navy-500 text-slate-700 dark:text-slate-200 rounded-lg text-sm font-medium hover:bg-dbx-oat-dark dark:hover:bg-dbx-navy-400 disabled:opacity-50">Generate DDL</button>
-            <button onClick={applyDdl} disabled={ddlLoading} className="px-4 py-1.5 bg-dbx-lava text-white rounded-lg text-sm font-medium hover:bg-red-700 disabled:opacity-50">Generate &amp; Apply DDL</button>
-            <label className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 cursor-pointer select-none"
-              title="Skip objects that already have a comment in Unity Catalog, preserving the existing one instead of overwriting it.">
-              <input type="checkbox" checked={skipExisting} onChange={e => setSkipExisting(e.target.checked)} className="rounded" />
-              Keep existing comments
-            </label>
-            {certifiedPolicy === 'warn' && (
-              <label className="flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 cursor-pointer select-none"
-                title="Under the 'warn' policy, the comments/tags on certified assets are overwritten by default (you'll be warned first). Check this to leave them untouched: certified tables/columns are skipped. The asset and its certified status are never changed.">
-                <input type="checkbox" checked={skipCertified} onChange={e => setSkipCertified(e.target.checked)} className="rounded" />
-                Skip applying to certified assets
-              </label>
-            )}
-            {certifiedPolicy === 'block' && (
-              <span className="flex items-center gap-1.5 text-xs text-emerald-700 dark:text-emerald-300 select-none"
-                title="Deployment policy certified_apply_policy=block: the comments/tags on certified assets are never overwritten and this cannot be overridden here. Uncertify an asset to let its comments/tags be updated.">
-                <span className="px-1 py-0 rounded bg-emerald-100 dark:bg-emerald-900/40 font-medium">policy: block</span>
-                Certified assets are protected
-              </span>
-            )}
-            <span className="text-[10px] text-slate-400 dark:text-slate-500" title="Apply DDL will execute ALTER TABLE / COMMENT ON statements against your Unity Catalog tables">Apply writes comments and tags to your tables</span>
+            <button onClick={generateDdl} disabled={ddlLoading || selectedWriteTypes.length === 0} className="px-4 py-1.5 bg-dbx-oat dark:bg-dbx-navy-500 text-slate-700 dark:text-slate-200 rounded-lg text-sm font-medium hover:bg-dbx-oat-dark dark:hover:bg-dbx-navy-400 disabled:opacity-50">Generate DDL</button>
+            <button onClick={applyDdl} disabled={ddlLoading || selectedWriteTypes.length === 0} className="px-4 py-1.5 bg-dbx-lava text-white rounded-lg text-sm font-medium hover:bg-red-700 disabled:opacity-50">Generate &amp; Apply DDL</button>
+            {selectedWriteTypes.length === 0
+              ? <span className="text-xs text-amber-700 dark:text-amber-300">Select at least one type to write.</span>
+              : <span className="text-[10px] text-slate-400 dark:text-slate-500" title="Apply executes COMMENT ON / ALTER TABLE SET TAGS / ADD CONSTRAINT statements against your Unity Catalog tables">Apply writes the selected metadata to your tables</span>}
           </div>
           {govTags.enabled && (<>
           <p className="text-[11px] font-medium uppercase tracking-wide text-slate-400 dark:text-slate-500 pt-1">Other actions</p>
@@ -2149,79 +2176,6 @@ function ReviewEditor() {
         </div>
       )}
 
-      {/* DDL Bundle -- unified advanced metadata export (advanced view only) */}
-      {!simplified && <div className="card p-5 space-y-3">
-        <h3 className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-          DDL Bundle <Tip text="Generate a unified SQL script covering comments, domain tags, sensitivity tags, ontology tags, and FK metadata. Export for use in other environments or apply directly." />
-        </h3>
-        <p className="text-xs text-slate-500 dark:text-slate-400">
-          Select the metadata types to include, then <strong>Generate Bundle</strong> to preview the SQL or <strong>Generate & Apply Bundle</strong> to execute it against your catalog.
-          Use the optional target catalog/schema fields to redirect output to a different location. You can also download or copy the generated SQL for manual review.
-        </p>
-        <p className="text-[10px] text-amber-600 dark:text-amber-400">
-          Applying a bundle will execute SQL statements (COMMENT ON, ALTER TABLE SET TAGS, ADD CONSTRAINT) against your Unity Catalog tables. Existing comments and tags of the selected types will be overwritten.
-        </p>
-        <div className="flex flex-wrap gap-2 items-center">
-          {[
-            ['comments', 'Comments'], ['domain', 'Domain'], ['sensitivity', 'Sensitivity'],
-            ['ontology', 'Ontology Tags'], ['fk', 'Foreign Keys'],
-          ].map(([key, label]) => (
-            <label key={key} className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border cursor-pointer select-none transition-all duration-200 ${bundleTypes[key] ? 'bg-dbx-teal/10 border-dbx-teal text-dbx-teal dark:bg-dbx-teal/20 dark:text-dbx-teal-light' : 'bg-white dark:bg-dbx-navy/60 border-slate-300 dark:border-dbx-navy-400/40 text-slate-600 dark:text-slate-400'}`}>
-              <input type="checkbox" checked={!!bundleTypes[key]} onChange={() => setBundleTypes(prev => ({ ...prev, [key]: !prev[key] }))} className="sr-only" />
-              {label}
-            </label>
-          ))}
-          {bundleTypes.fk && (
-            <select value={fkMode} onChange={e => setFkMode(e.target.value)}
-              className="border border-slate-300 dark:border-dbx-navy-400/40 rounded px-2 py-1 text-xs bg-white dark:bg-dbx-navy/60 dark:text-slate-200">
-              <option value="tags">FK as Tags</option>
-              <option value="constraints">FK as Constraints</option>
-            </select>
-          )}
-        </div>
-        <div className="flex flex-wrap items-center gap-3">
-          <input value={bundleTargetCatalog} onChange={e => setBundleTargetCatalog(e.target.value)} placeholder="Target catalog (optional)"
-            className="border border-slate-300 dark:border-dbx-navy-400/40 rounded px-2 py-1.5 text-sm w-48 bg-white dark:bg-dbx-navy/60 dark:text-slate-200" />
-          <input value={bundleTargetSchema} onChange={e => setBundleTargetSchema(e.target.value)} placeholder="Target schema (optional)"
-            className="border border-slate-300 dark:border-dbx-navy-400/40 rounded px-2 py-1.5 text-sm w-48 bg-white dark:bg-dbx-navy/60 dark:text-slate-200" />
-          <button onClick={generateBundle} disabled={bundleLoading} className="px-4 py-1.5 bg-dbx-oat dark:bg-dbx-navy-500 text-slate-700 dark:text-slate-200 rounded-lg text-sm font-medium hover:bg-dbx-oat-dark dark:hover:bg-dbx-navy-400 disabled:opacity-50">Generate Bundle</button>
-          <button onClick={applyBundle} disabled={bundleLoading} className="px-4 py-1.5 bg-dbx-lava text-white rounded-lg text-sm font-medium hover:bg-red-700 disabled:opacity-50">Generate & Apply Bundle</button>
-          {bundleSql && (
-            <>
-              <button onClick={downloadBundleSql} className="px-4 py-1.5 bg-dbx-oat dark:bg-dbx-navy-500 text-slate-700 dark:text-slate-200 rounded-lg text-sm font-medium hover:bg-dbx-oat-dark dark:hover:bg-dbx-navy-400">Download .sql</button>
-              <button onClick={() => navigator.clipboard.writeText(bundleSql)} className="px-4 py-1.5 bg-dbx-oat dark:bg-dbx-navy-500 text-slate-700 dark:text-slate-200 rounded-lg text-sm font-medium hover:bg-dbx-oat-dark dark:hover:bg-dbx-navy-400">Copy SQL</button>
-            </>
-          )}
-        </div>
-        {bundleLoading && <p className="text-sm text-slate-500">
-          {bundleApplyProgress ? `Applying: ${bundleApplyProgress.current_section || '...'} (${bundleApplyProgress.total_applied || 0} applied)` : 'Generating DDL bundle...'}
-        </p>}
-        {bundleError && <p className="text-sm text-red-600">{bundleError}</p>}
-        {bundleWarnings && bundleWarnings.length > 0 && (
-          <div className="text-xs text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-700/30 rounded px-3 py-2 space-y-0.5">
-            {bundleWarnings.map((w, i) => <p key={i}>{w}</p>)}
-          </div>
-        )}
-        {bundleCounts && (
-          <div className="flex flex-wrap gap-2">
-            {Object.entries(bundleCounts).filter(([, n]) => n > 0).map(([k, n]) => (
-              <span key={k} className="px-2 py-0.5 bg-dbx-teal/10 dark:bg-dbx-teal/20 text-dbx-teal dark:text-dbx-teal-light rounded text-xs font-medium">{k.replace(/_/g, ' ')}: {n}</span>
-            ))}
-          </div>
-        )}
-        {bundleVolumePath && <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">Saved to: {bundleVolumePath}</p>}
-        {bundleApplyResult && (bundleApplyResult.ok
-          ? <p className="text-sm text-green-600">Applied {bundleApplyResult.applied} statement(s).</p>
-          : bundleApplyResult.detail
-            ? <p className="text-sm text-red-600">{bundleApplyResult.detail}</p>
-            : <p className="text-sm text-amber-700">Applied {bundleApplyResult.applied}, {bundleApplyResult.errors} failed.</p>
-        )}
-        {bundleSql && (
-          <div className="relative">
-            <pre className="text-xs text-slate-800 dark:text-slate-200 bg-dbx-oat dark:bg-dbx-navy-600 border border-slate-200 dark:border-dbx-navy-400/30 rounded-lg p-3 overflow-auto max-h-80 whitespace-pre-wrap">{bundleSql}</pre>
-          </div>
-        )}
-      </div>}
 
 
       {/* Volume file browser modal */}

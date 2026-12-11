@@ -2070,3 +2070,36 @@ class TestBackgroundApply:
         monkeypatch.setattr(api_server, "_execute_stmts_batched", boom)
         api_server._run_apply_task("t2", [_COL_A], [_COL_A], [], [], [])
         assert tasks["t2"]["status"] == "error" and "warehouse stopped" in tasks["t2"]["error"]
+
+
+class TestMultiTypeApply:
+    def test_flatten_sections_keeps_order_and_labels(self):
+        stmts, labels = api_server._flatten_sections(
+            {"comments": [_TBL_COMMENT, _COL_A], "fk_tags": [_TAG_A], "domain": []})
+        assert stmts == [_TBL_COMMENT, _COL_A, _TAG_A]
+        assert labels == ["comments", "comments", "fk_tags"]
+
+    def test_apply_log_carries_sections(self):
+        stmts = [_COL_A, _TAG_A]
+        log, _ = api_server._build_apply_log(stmts, stmts, [], [], [], sections=["comments", "sensitivity"])
+        assert [e["section"] for e in log] == ["comments", "sensitivity"]
+
+    def test_apply_log_without_sections_is_unchanged(self):
+        log, _ = api_server._build_apply_log([_COL_A], [_COL_A], [], [], [])
+        assert "section" not in log[0]
+
+    def test_worker_passes_sections_to_log(self, monkeypatch):
+        tasks = {"t3": {"status": "running", "total": 2, "done": 0}}
+        monkeypatch.setattr(api_server, "_apply_ddl_tasks", tasks)
+        monkeypatch.setattr(api_server, "execute_sql", lambda sql, **k: [])
+        api_server._run_apply_task("t3", [_COL_A, _TAG_A], [_COL_A, _TAG_A], [], [], [],
+                                   sections=["comments", "ontology"])
+        assert [e["section"] for e in tasks["t3"]["log"]] == ["comments", "ontology"]
+
+    def test_constraint_statements_always_apply(self, monkeypatch):
+        """FK constraints aren't parseable targets: the gate never drops them (fail open)."""
+        monkeypatch.setattr(api_server, "_DEPLOY_CERT_POLICY", "block")
+        monkeypatch.setattr(api_server, "_read_uc_current", lambda tables: _uc(certified=True))
+        con = f"ALTER TABLE {_T} ADD CONSTRAINT fk_a FOREIGN KEY (a) REFERENCES `c`.`s`.`p` (id);"
+        to_apply, _, blocked = api_server._filter_stmts_by_policy([con, _TBL_COMMENT], "skip_existing", "block")
+        assert to_apply == [con] and len(blocked) == 1
