@@ -580,3 +580,12 @@ def test_page_names_query_is_unlimited_and_excludes_discarded():
     q = captured["sql"]
     assert "status != 'discarded'" in q and "uc_page_name IS NOT NULL" in q
     assert "LIMIT" not in q.upper() and "SELECT page_id, uc_page_name" in q
+
+
+def test_clip_strips_sdk_config_tail():
+    from dbxmetagen import uc_pages as up
+    msg = ("User is not authorized to access domains. Config: host=https://example.cloud.databricks.com, "
+           "token=***, client_id=00000000-0000-0000-0000-000000000000, auth_type=pat. Env: DATABRICKS_HOST")
+    out = up._clip(msg, 500)
+    assert out == "User is not authorized to access domains"
+    assert "client_id" not in up.probe(lambda *a, **k: (_ for _ in ()).throw(RuntimeError(msg)))["reason"]
