@@ -3053,30 +3053,13 @@ def _apply_column_comments_batched(spark, col_comments: dict, on_failure) -> int
     return success
 
 
-def _can_batch_ddl() -> bool:
-    """Whether to try batching column comments into one ALTER TABLE ... ALTER COLUMN.
-
-    Batch unless the runtime is positively known to be older than DBR 16.3 (the first version
-    with multi-column ALTER COLUMN). Serverless reports DATABRICKS_RUNTIME_VERSION as
-    ``client.N.M`` and Databricks Apps don't set it; both now try the batch, because a failed
-    batch is retried column by column (see _apply_column_comments_batched), so the worst case
-    is today's one-statement-per-column behaviour. Versions are compared as (major, minor), so
-    e.g. 16.10 counts as newer than 16.3.
-    """
-    dbr = os.environ.get("DATABRICKS_RUNTIME_VERSION")
-    if not dbr:
-        return True
-    m = re.match(r"^(\d+)\.(\d+)", dbr.strip())
-    if not m:
-        return True  # e.g. client.2.5 (serverless): try the batch; the fallback covers failure
-    return (int(m.group(1)), int(m.group(2))) >= (16, 3)
-
 def apply_comment_ddl(df: DataFrame, config: MetadataConfig) -> dict:
     """
     Applies the comment DDL statements stored in the DataFrame to the table.
 
-    On DBR 16.3+ batches all column comments per table into one ALTER TABLE ...
-    ALTER COLUMN statement (comma-separated columns) to reduce round-trips.
+    Column comments are batched into one ALTER TABLE ... ALTER COLUMN statement per chunk of
+    up to _COMMENT_BATCH_SIZE columns to reduce round-trips. A chunk that fails for any
+    reason (including a runtime older than DBR 16.3) is retried one column at a time.
 
     Args:
         df (DataFrame): The DataFrame containing the DDL statements.
@@ -3128,40 +3111,29 @@ def apply_comment_ddl(df: DataFrame, config: MetadataConfig) -> dict:
         skipped_certified = len(_cert_hits)
     ddl_statements = [{"ddl": d} for d in _to_apply]
 
-    use_batch = _can_batch_ddl()
+    # Column comments: always try one batched statement per chunk of columns and fall back
+    # to one statement per column if it fails (e.g. a runtime older than DBR 16.3, a dropped
+    # column, a view the job does not own). See _apply_column_comments_batched.
+    table_level_ddls = []
+    col_comments = defaultdict(list)  # table -> [(col, comment, original_ddl), ...]
 
-    if use_batch:
-        table_level_ddls = []
-        col_comments = defaultdict(list)  # table -> [(col, comment), ...]
-
-        for row in ddl_statements:
-            ddl = row["ddl"]
-            if _is_column_level_ddl(ddl):
-                tbl, col, comment = _parse_column_ddl(ddl)
-                if tbl and col and comment is not None:
-                    col_comments[tbl].append((col, comment, ddl))
-                else:
-                    table_level_ddls.append(ddl)
+    for row in ddl_statements:
+        ddl = row["ddl"]
+        if _is_column_level_ddl(ddl):
+            tbl, col, comment = _parse_column_ddl(ddl)
+            if tbl and col and comment is not None:
+                col_comments[tbl].append((col, comment, ddl))
             else:
                 table_level_ddls.append(ddl)
+        else:
+            table_level_ddls.append(ddl)
 
-        # Apply table-level DDLs (table comments, tags, etc.) individually
-        for ddl in table_level_ddls:
-            try:
-                spark.sql(ddl)
-                success_count += 1
-            except Exception as e:
-                concise_error = extract_concise_error(e)
-                logger.error("Error applying DDL: %s", concise_error)
-                if "Tag policy violation" in concise_error:
-                    match = re.search(r"'(\w+)' cannot be set to '(\S+)'", concise_error)
-                    if match:
-                        missing_tags.append(f"{match.group(1)}={match.group(2)}")
-                failed_statements.append({"statement": ddl, "error": concise_error})
-
-        # Apply batched column comments (chunks of up to _COMMENT_BATCH_SIZE per statement); a
-        # failed chunk is retried column by column so one bad column doesn't lose the table.
-        def _record_column_failure(ddl, e):
+    # Apply table-level DDLs (table comments, tags, etc.) individually
+    for ddl in table_level_ddls:
+        try:
+            spark.sql(ddl)
+            success_count += 1
+        except Exception as e:
             concise_error = extract_concise_error(e)
             logger.error("Error applying DDL: %s", concise_error)
             if "Tag policy violation" in concise_error:
@@ -3170,22 +3142,18 @@ def apply_comment_ddl(df: DataFrame, config: MetadataConfig) -> dict:
                     missing_tags.append(f"{match.group(1)}={match.group(2)}")
             failed_statements.append({"statement": ddl, "error": concise_error})
 
-        success_count += _apply_column_comments_batched(spark, col_comments, _record_column_failure)
-    else:
-        # Fallback: per-statement execution (DBR < 16.3 or unknown client.* runtime)
-        for row in ddl_statements:
-            ddl_statement = row["ddl"]
-            try:
-                spark.sql(ddl_statement)
-                success_count += 1
-            except Exception as e:
-                concise_error = extract_concise_error(e)
-                logger.error("Error applying DDL: %s", concise_error)
-                if "Tag policy violation" in concise_error:
-                    match = re.search(r"'(\w+)' cannot be set to '(\S+)'", concise_error)
-                    if match:
-                        missing_tags.append(f"{match.group(1)}={match.group(2)}")
-                failed_statements.append({"statement": ddl_statement, "error": concise_error})
+    # Apply batched column comments (chunks of up to _COMMENT_BATCH_SIZE per statement); a
+    # failed chunk is retried column by column so one bad column doesn't lose the table.
+    def _record_column_failure(ddl, e):
+        concise_error = extract_concise_error(e)
+        logger.error("Error applying DDL: %s", concise_error)
+        if "Tag policy violation" in concise_error:
+            match = re.search(r"'(\w+)' cannot be set to '(\S+)'", concise_error)
+            if match:
+                missing_tags.append(f"{match.group(1)}={match.group(2)}")
+        failed_statements.append({"statement": ddl, "error": concise_error})
+
+    success_count += _apply_column_comments_batched(spark, col_comments, _record_column_failure)
 
     if missing_tags:
         logger.warning(

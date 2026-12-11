@@ -71,7 +71,6 @@ class TestDetermineSamplingRatio:
 
 from dbxmetagen.processing import (
     _batch_column_comment_ddl,
-    _can_batch_ddl,
     extract_concise_error,
 )
 
@@ -1034,7 +1033,7 @@ class TestDqGrade:
 
 
 # ---------------------------------------------------------------------------
-# 13. processing._batch_column_comment_ddl and _can_batch_ddl
+# 13. processing._batch_column_comment_ddl
 # ---------------------------------------------------------------------------
 
 
@@ -1058,38 +1057,6 @@ class TestBatchColumnCommentDdl:
     def test_double_quotes_sanitized_in_comment(self):
         sql = _batch_column_comment_ddl("t", [("c", 'say "hi"')])
         assert 'COMMENT "say \'hi\'"' in sql
-
-
-class TestCanBatchDdl:
-    def test_none_allows_batch(self):
-        env_wo = {k: v for k, v in os.environ.items() if k != "DATABRICKS_RUNTIME_VERSION"}
-        with patch.dict(os.environ, env_wo, clear=True):
-            assert "DATABRICKS_RUNTIME_VERSION" not in os.environ
-            assert _can_batch_ddl() is True
-
-    def test_numeric_16_3_and_above(self):
-        with patch.dict("os.environ", {"DATABRICKS_RUNTIME_VERSION": "16.3"}):
-            assert _can_batch_ddl() is True
-        with patch.dict("os.environ", {"DATABRICKS_RUNTIME_VERSION": "17.0"}):
-            assert _can_batch_ddl() is True
-
-    def test_numeric_below_16_3_disallows(self):
-        with patch.dict("os.environ", {"DATABRICKS_RUNTIME_VERSION": "15.4"}):
-            assert _can_batch_ddl() is False
-
-    def test_serverless_client_runtime_tries_batch(self):
-        """Serverless reports client.N.M; it now tries the batch (failures retry per column)."""
-        for v in ("client.1.13", "client.2.5"):
-            with patch.dict("os.environ", {"DATABRICKS_RUNTIME_VERSION": v}):
-                assert _can_batch_ddl() is True
-
-    def test_versions_compare_numerically_not_as_decimals(self):
-        with patch.dict("os.environ", {"DATABRICKS_RUNTIME_VERSION": "16.10"}):
-            assert _can_batch_ddl() is True        # float("16.10") == 16.1 would say no
-        with patch.dict("os.environ", {"DATABRICKS_RUNTIME_VERSION": "16.2"}):
-            assert _can_batch_ddl() is False
-        with patch.dict("os.environ", {"DATABRICKS_RUNTIME_VERSION": "17.3.x-cpu-ml-scala2.13"}):
-            assert _can_batch_ddl() is True
 
 
 # ---------------------------------------------------------------------------
