@@ -154,8 +154,12 @@ def _tokens(text: Any) -> set:
     return {t for t in toks if len(t) > 1 and t not in _STOP}
 
 
+_SDK_CONFIG_TAIL = re.compile(r"\.?\s*Config: host=.*", re.DOTALL)
+
+
 def _clip(text: Any, n: int) -> str:
-    s = str(text or "").strip()
+    # SDK auth errors append "Config: host=..., client_id=..., Env: ..." -- never surface that to the UI.
+    s = _SDK_CONFIG_TAIL.sub("", str(text or "")).strip()
     return s if len(s) <= n else s[: max(n - 1, 0)].rstrip() + "…"
 
 
