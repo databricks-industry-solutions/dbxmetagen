@@ -2276,6 +2276,9 @@ class GenerateDDLBody(BaseModel):
     # Preview only: also return each statement's current UC state (existing comment,
     # certified) so the UI can show what apply would skip without another request.
     include_uc_state: Optional[bool] = False
+    # Save the generated SQL to the output volume (default, unchanged for API callers). The
+    # bundle turns this off for its internal per-type calls and saves one combined script.
+    save_to_volume: Optional[bool] = True
 
 
 def _table_where(identifiers: list[str]) -> str:
@@ -2375,7 +2378,7 @@ def generate_ddl(body: GenerateDDLBody):
     )
 
     vol_path = None
-    if stmts:
+    if stmts and getattr(body, "save_to_volume", True) is not False:
         from datetime import datetime
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         current_date = datetime.now().strftime("%Y%m%d")
@@ -2994,6 +2997,7 @@ def generate_ddl_bundle(body: DDLBundleBody):
                 subdomain_tag_key=body.subdomain_tag_key,
                 sensitivity_tag_key=body.sensitivity_tag_key,
                 sensitivity_type_tag_key=getattr(body, "sensitivity_type_tag_key", None),
+                save_to_volume=False,  # the bundle saves one combined script below
             )
             core_out = generate_ddl(core_body)
             core_stmts = core_out.get("statements") or []
