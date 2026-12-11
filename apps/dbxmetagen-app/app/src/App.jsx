@@ -27,6 +27,7 @@ import { cachedFetchObj, invalidateCache, TTL } from './apiCache'
 import { Joyride, STATUS } from 'react-joyride'
 import AgentChat from './components/AgentChat'
 import BatchJobs from './components/BatchJobs'
+import RunIssueNotifications from './components/RunIssueNotifications'
 import MetadataReview from './components/MetadataReview'
 import EntityBrowser from './components/EntityBrowser'
 import SemanticLayer from './components/SemanticLayer'
@@ -554,6 +555,7 @@ export default function App() {
           )
         })}
       </main>
+      <RunIssueNotifications />
       {sessionExpired && (
         <div className="fixed inset-0 z-[9999] bg-black/50 flex items-center justify-center backdrop-blur-sm">
           <div className="card p-8 max-w-md text-center shadow-xl">

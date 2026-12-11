@@ -896,6 +896,46 @@ run continues. See [Foundation Model API limits](https://docs.databricks.com/aws
 **Fix:** Ask your account team to raise the rate limits for the endpoint you're using. 
 Until then, run fewer jobs against the same endpoint at once and/or narrow the table scope.
 
+### Some columns have no comment or classification after a successful run
+
+Now and then the model returns malformed structured output for a chunk of columns, for example 25
+column names with only 24 descriptions. dbxmetagen won't guess which description goes with which
+column, so it writes nothing for that chunk and keeps the rest of the table. The job still
+succeeds, and the gap is recorded in `table_processing_log`:
+
+- `status` starts with `Partial success - N of M columns got no metadata ...`
+- `columns_expected`, `columns_missing`, and `missing_columns` give the counts and the column names
+  (the name list is capped at 100).
+
+Find tables that still have gaps. This looks at each table's latest log row, so a table you
+already re-ran successfully drops out of the list:
+
+```sql
+SELECT full_table_name, mode, status, columns_missing, columns_expected, missing_columns, _updated_at
+FROM <catalog>.<schema>.table_processing_log
+QUALIFY ROW_NUMBER() OVER (PARTITION BY full_table_name, mode ORDER BY _updated_at DESC) = 1
+  AND (columns_missing > 0 OR status LIKE 'Processing failed%')
+ORDER BY _updated_at DESC;
+```
+
+Each row also carries the job's `run_id`. In the app, Run History marks every run that had failed
+or partial tables with a "Completed with issues" badge; click it to see the tables. When the app
+tracks a generation run that finishes this way, it also shows a notification (including runs that
+finished in the last 24 hours while the app was closed). Failed tables (`status` starting with
+`Processing failed`) are reported the same way.
+
+**Fix:** re-run those tables: pass the `full_table_name` values from the query above as
+`table_names`. The whole table is regenerated, not just the missing columns, so with `apply_ddl`
+on, the columns that were already fine get new comments too (columns in `metadata_overrides.csv`
+are never sent to the model). Failures like this are random, so a second run usually fills them.
+If a table keeps failing, lower `columns_per_call` (default 10). To get notified outside the app,
+save the query above as a [Databricks SQL alert](https://docs.databricks.com/aws/en/sql/user/alerts/)
+that fires when it returns rows. Nothing is set up for you by default.
+
+Tables with column gaps stay `completed` in the control table, so
+`include_previously_failed_tables` does not pick them up; only tables that threw an error are
+marked `failed`.
+
 ### Known Limitations
 
 - **`sample_size=0` degrades PI and domain quality.** With no row sampling, PI detection and domain

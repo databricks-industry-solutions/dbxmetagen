@@ -1964,6 +1964,149 @@ def get_metadata_has_run():
     return {"has_run": len(rows) > 0}
 
 
+def _processing_issue_kind(status: Optional[str]) -> Optional[str]:
+    """Classify a table_processing_log status: 'failed', 'partial', or None (fine)."""
+    s = (status or "").strip()
+    if s.startswith("Processing failed"):
+        return "failed"
+    if s.startswith("Partial success"):
+        return "partial"
+    return None
+
+
+def _summarize_processing_issues(rows: list[dict]) -> list[dict]:
+    """Latest row per (table, mode) within one run, keeping only failed / partial ones.
+
+    A retried task logs the same table again in the same run, so a table that failed
+    on attempt 1 and succeeded on attempt 2 must not be reported.
+    """
+    latest: dict = {}
+    for r in rows:
+        key = (r.get("full_table_name"), r.get("mode"))
+        if key not in latest or str(r.get("_updated_at") or "") >= str(latest[key].get("_updated_at") or ""):
+            latest[key] = r
+    issues = []
+    for (table, mode), r in latest.items():
+        kind = _processing_issue_kind(r.get("status"))
+        if not kind:
+            continue
+
+        def _int(v):
+            try:
+                return int(v) if v not in (None, "") else None
+            except (TypeError, ValueError):
+                return None
+
+        issues.append({
+            "table": table,
+            "mode": mode,
+            "kind": kind,
+            "status": r.get("status"),
+            "columns_missing": _int(r.get("columns_missing")),
+            "columns_expected": _int(r.get("columns_expected")),
+            "missing_columns": r.get("missing_columns") or None,
+            "updated_at": r.get("_updated_at"),
+        })
+    issues.sort(key=lambda i: (i["kind"] != "failed", str(i["table"] or "")))
+    return issues
+
+
+@app.get("/api/metadata/processing-issues")
+def get_processing_issues(run_id: int):
+    return _processing_issues_for_run(run_id)
+
+
+def _processing_issues_for_run(run_id: int) -> dict:
+    """Failed and partially generated tables for one job run, from table_processing_log.
+
+    The app calls this when a generation run it is tracking finishes, so a run that
+    "succeeded" while some tables failed or lost columns to malformed model output
+    gets a visible notification. Rows are matched on the run_id the job stamps on
+    each log row. Returns supported=False (no error) when the log table doesn't
+    exist yet or predates the run_id column.
+    """
+    empty = {"run_id": run_id, "supported": False, "issues": [], "failed": 0, "partial": 0}
+    q = (
+        f"SELECT * FROM {fq('table_processing_log')} "
+        f"WHERE run_id = {_safe_sql_str(str(int(run_id)))}"
+    )
+    try:
+        rows = execute_sql(q)
+    except HTTPException as e:
+        detail = str(e.detail or "")
+        if e.status_code == 404 or "UNRESOLVED_COLUMN" in detail or "cannot be resolved" in detail:
+            return empty
+        raise
+    issues = _summarize_processing_issues(rows)
+    return {
+        "run_id": run_id,
+        "supported": True,
+        "issues": issues,
+        "failed": sum(1 for i in issues if i["kind"] == "failed"),
+        "partial": sum(1 for i in issues if i["kind"] == "partial"),
+    }
+
+
+_MAX_ISSUE_RUN_IDS = 50
+
+
+def _parse_run_ids(run_ids: str) -> list[int]:
+    """Comma-separated job run ids -> de-duplicated ints (digits only, max 50)."""
+    out: list[int] = []
+    for part in (run_ids or "").split(","):
+        p = part.strip()
+        if p.isdigit() and int(p) not in out:
+            out.append(int(p))
+    return out[:_MAX_ISSUE_RUN_IDS]
+
+
+@app.get("/api/metadata/processing-issues/runs")
+def get_processing_issues_for_runs(run_ids: str = ""):
+    return _processing_issues_for_runs(run_ids)
+
+
+def _processing_issues_for_runs(run_ids: str) -> dict:
+    """Run History badges: {run_id: summary} for the given runs that had failed or
+    partially generated tables. Runs without issues are omitted.
+
+    One query for a page of runs. It keeps only the latest row per (run, table, mode)
+    and only failed / partial ones, so a 1,000-table run returns just its problem
+    tables, and a table that a task retry fixed is not reported. Returns {} when the
+    log table doesn't exist yet or predates the run_id column.
+    """
+    ids = _parse_run_ids(run_ids)
+    if not ids:
+        return {}
+    id_list = ", ".join(_safe_sql_str(str(i)) for i in ids)
+    q = (
+        f"SELECT * FROM {fq('table_processing_log')} "
+        f"WHERE run_id IN ({id_list}) "
+        "QUALIFY ROW_NUMBER() OVER (PARTITION BY run_id, full_table_name, mode "
+        "ORDER BY _updated_at DESC) = 1 "
+        "AND (status LIKE 'Processing failed%' OR status LIKE 'Partial success%')"
+    )
+    try:
+        rows = execute_sql(q)
+    except HTTPException as e:
+        detail = str(e.detail or "")
+        if e.status_code == 404 or "UNRESOLVED_COLUMN" in detail or "cannot be resolved" in detail:
+            return {}
+        raise
+    by_run: dict[str, list[dict]] = {}
+    for r in rows:
+        by_run.setdefault(str(r.get("run_id")), []).append(r)
+    out = {}
+    for rid, run_rows in by_run.items():
+        issues = _summarize_processing_issues(run_rows)
+        if issues:
+            out[rid] = {
+                "issues": issues,
+                "failed": sum(1 for i in issues if i["kind"] == "failed"),
+                "partial": sum(1 for i in issues if i["kind"] == "partial"),
+            }
+    return out
+
+
 @app.get("/api/metadata/knowledge-base")
 def get_knowledge_base(table_name: Optional[str] = None, schema_name: Optional[str] = None, limit: int = 100):
     _validate_filter(table_name, "table_name")

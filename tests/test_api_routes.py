@@ -2175,3 +2175,124 @@ class TestReadUcCurrentParallel:
             raise AssertionError("no query expected")
         monkeypatch.setattr(api_server, "execute_sql", boom)
         assert api_server._read_uc_current([]) == {}
+
+
+# ---------------------------------------------------------------------------
+# /api/metadata/processing-issues: per-run failed / partial tables
+# ---------------------------------------------------------------------------
+class TestProcessingIssues:
+    def test_kind(self):
+        k = api_server._processing_issue_kind
+        assert k("Processing failed: boom") == "failed"
+        assert k("Partial success - 25 of 50 columns got no metadata") == "partial"
+        assert k("Partial success - 2 DDL statements failed") == "partial"
+        assert k("Table processed") is None
+        assert k("Skipped - No metadata generated") is None
+        assert k(None) is None
+
+    def test_latest_attempt_wins_and_ok_tables_dropped(self):
+        rows = [
+            {"full_table_name": "c.s.a", "mode": "comment", "status": "Processing failed: x",
+             "_updated_at": "2026-12-07 10:00:00"},
+            {"full_table_name": "c.s.a", "mode": "comment", "status": "Table processed",
+             "_updated_at": "2026-12-07 10:05:00"},  # retry succeeded
+            {"full_table_name": "c.s.b", "mode": "comment",
+             "status": "Partial success - 25 of 50 columns got no metadata",
+             "columns_missing": "25", "columns_expected": "50", "missing_columns": "c0, c1",
+             "_updated_at": "2026-12-07 10:01:00"},
+            {"full_table_name": "c.s.c", "mode": "pi", "status": "Processing failed: y",
+             "_updated_at": "2026-12-07 10:02:00"},
+            {"full_table_name": "c.s.d", "mode": "comment", "status": "Table processed",
+             "_updated_at": "2026-12-07 10:03:00"},
+        ]
+        issues = api_server._summarize_processing_issues(rows)
+        assert [(i["table"], i["kind"]) for i in issues] == [("c.s.c", "failed"), ("c.s.b", "partial")]
+        assert issues[1]["columns_missing"] == 25
+        assert issues[1]["columns_expected"] == 50
+
+    def test_endpoint_counts(self, monkeypatch):
+        seen = {}
+
+        def fake_sql(q, **kw):
+            seen["q"] = q
+            return [
+                {"full_table_name": "c.s.b", "mode": "comment", "status": "Partial success - 1 of 2 columns",
+                 "_updated_at": "t"},
+                {"full_table_name": "c.s.c", "mode": "comment", "status": "Processing failed: y",
+                 "_updated_at": "t"},
+            ]
+
+        monkeypatch.setattr(api_server, "execute_sql", fake_sql)
+        out = api_server._processing_issues_for_run(123)
+        assert "run_id = '123'" in seen["q"]
+        assert "table_processing_log" in seen["q"]
+        assert out["supported"] is True
+        assert (out["failed"], out["partial"]) == (1, 1)
+
+    @pytest.mark.parametrize("code,detail", [
+        (404, "TABLE_OR_VIEW_NOT_FOUND"),
+        (500, "[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column with name `run_id` cannot be resolved"),
+    ])
+    def test_missing_table_or_column_is_unsupported_not_error(self, monkeypatch, code, detail):
+        def boom(q, **kw):
+            raise api_server.HTTPException(status_code=code, detail=detail)
+
+        monkeypatch.setattr(api_server, "execute_sql", boom)
+        out = api_server._processing_issues_for_run(5)
+        assert out["supported"] is False
+        assert out["issues"] == []
+
+    def test_other_errors_propagate(self, monkeypatch):
+        def boom(q, **kw):
+            raise api_server.HTTPException(status_code=403, detail="Permission denied")
+
+        monkeypatch.setattr(api_server, "execute_sql", boom)
+        with pytest.raises(api_server.HTTPException):
+            api_server._processing_issues_for_run(5)
+
+    def test_parse_run_ids_digits_only_deduped_capped(self):
+        p = api_server._parse_run_ids
+        assert p("12, 34,12,,x1,'; DROP,56") == [12, 34, 56]
+        assert p("") == []
+        assert len(p(",".join(str(i) for i in range(200)))) == api_server._MAX_ISSUE_RUN_IDS
+
+    def test_runs_endpoint_groups_by_run_and_omits_clean_runs(self, monkeypatch):
+        seen = {}
+
+        def fake_sql(q, **kw):
+            seen["q"] = q
+            return [
+                {"run_id": "11", "full_table_name": "c.s.a", "mode": "comment",
+                 "status": "Processing failed: x", "_updated_at": "t"},
+                {"run_id": "11", "full_table_name": "c.s.b", "mode": "comment",
+                 "status": "Partial success - 3 of 9 columns", "columns_missing": "3", "_updated_at": "t"},
+                {"run_id": "22", "full_table_name": "c.s.b", "mode": "pi",
+                 "status": "Partial success - 1 of 9 columns", "_updated_at": "t"},
+            ]
+
+        monkeypatch.setattr(api_server, "execute_sql", fake_sql)
+        out = api_server._processing_issues_for_runs("11,22,33")
+        assert "run_id IN ('11', '22', '33')" in seen["q"]
+        # Latest attempt per table is picked in SQL, before the failed/partial filter.
+        assert "PARTITION BY run_id, full_table_name, mode" in seen["q"]
+        assert set(out) == {"11", "22"}
+        assert (out["11"]["failed"], out["11"]["partial"]) == (1, 1)
+        assert (out["22"]["failed"], out["22"]["partial"]) == (0, 1)
+
+    def test_runs_endpoint_no_ids_skips_query(self, monkeypatch):
+        def boom(q, **kw):
+            raise AssertionError("should not query")
+
+        monkeypatch.setattr(api_server, "execute_sql", boom)
+        assert api_server._processing_issues_for_runs("abc") == {}
+
+    @pytest.mark.parametrize("code,detail", [
+        (404, "TABLE_OR_VIEW_NOT_FOUND"),
+        (500, "[UNRESOLVED_COLUMN.WITH_SUGGESTION] A column with name `run_id` cannot be resolved"),
+    ])
+    def test_runs_endpoint_old_log_returns_empty(self, monkeypatch, code, detail):
+        def boom(q, **kw):
+            raise api_server.HTTPException(status_code=code, detail=detail)
+
+        monkeypatch.setattr(api_server, "execute_sql", boom)
+        assert api_server._processing_issues_for_runs("5") == {}
