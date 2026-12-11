@@ -139,6 +139,28 @@ export function DdlPreviewPanel({ preview, skipExisting, blockCertified, stale }
   )
 }
 
+// Long warehouse errors (full message, suggestions, sometimes a stack trace) are cut to the
+// first ERROR_PREVIEW_CHARS characters, with a toggle to show the rest.
+const ERROR_PREVIEW_CHARS = 200
+
+export function ErrorText({ text, className = '' }) {
+  const [open, setOpen] = useState(false)
+  const full = String(text ?? '')
+  const long = full.length > ERROR_PREVIEW_CHARS
+  const shown = !long || open ? full : `${full.slice(0, ERROR_PREVIEW_CHARS).trimEnd()}…`
+  return (
+    <div className={className}>
+      <span className="whitespace-pre-wrap break-words">{shown}</span>
+      {long && (
+        <button onClick={() => setOpen(v => !v)} aria-expanded={open}
+          className="ml-1.5 font-sans text-xs font-medium underline text-red-700 dark:text-red-300 hover:text-red-800 dark:hover:text-red-200">
+          {open ? 'Show less' : `Show more (${full.length - ERROR_PREVIEW_CHARS} more characters)`}
+        </button>
+      )}
+    </div>
+  )
+}
+
 const LOG_ICON = { applied: '✓', skipped: '↷', blocked: '🛡', error: '✕' }
 const LOG_LABEL = { applied: 'applied', skipped: 'kept existing', blocked: 'certified, skipped', error: 'error' }
 const LOG_CLS = { applied: 'text-emerald-700 dark:text-emerald-300', skipped: 'text-slate-500 dark:text-slate-400',
@@ -180,7 +202,7 @@ export function ApplyResultsPanel({ result, certifiedPolicy, stale }) {
   if (result.detail) {
     return (
       <OutputPanel title="Apply results" subtitle="did not finish" meta={result.meta} at={result.appliedAt} tone="error" stale={stale}>
-        <p className="text-sm text-red-600 dark:text-red-400">{result.detail}</p>
+        <ErrorText text={result.detail} className="text-sm text-red-600 dark:text-red-400" />
         <p className="text-[11px] text-slate-500 dark:text-slate-400">
           Some statements may already have been written. Check the table in Catalog Explorer, or generate the preview again to see the current state.
         </p>
@@ -239,7 +261,7 @@ export function ApplyResultsPanel({ result, certifiedPolicy, stale }) {
       {result.errors?.map((e, i) => (
         <div key={i} className="text-xs bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800/50 rounded p-2">
           <p className="text-red-700 dark:text-red-300 font-mono truncate" title={e.statement}>{e.statement}</p>
-          <p className="text-red-600 dark:text-red-400 mt-1">{e.error}</p>
+          <ErrorText text={e.error} className="text-red-600 dark:text-red-400 mt-1" />
           {e.governed_tag && <p className="text-amber-700 dark:text-amber-300 mt-1 font-medium">{e.hint}</p>}
         </div>
       ))}
@@ -258,7 +280,7 @@ export function ApplyResultsPanel({ result, certifiedPolicy, stale }) {
                   <td className="px-2 py-1 font-mono whitespace-nowrap text-slate-600 dark:text-slate-300">{e.object || '—'}</td>
                   <td className="px-2 py-1 font-mono text-slate-700 dark:text-slate-200 break-all">
                     {e.statement}
-                    {e.error && <div className="text-red-600 dark:text-red-400 font-sans mt-0.5">{e.error}</div>}
+                    {e.error && <ErrorText text={e.error} className="text-red-600 dark:text-red-400 font-sans mt-0.5" />}
                   </td>
                 </tr>
               ))}
