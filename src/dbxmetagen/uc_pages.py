@@ -76,7 +76,9 @@ PAGES_UNAVAILABLE_HINT = (
     "UC Pages / Domains are not reachable from this workspace with the current identity. Pages "
     "require Unity Catalog semantics (Pages + Domains) to be enabled, at least one Domain to exist, "
     "and the caller to hold Page/Domain permissions (listing needs MANAGE DISCOVER or MANAGE "
-    "DOMAIN). Under OBO the user's token also needs the 'knowledge' API scope."
+    "DOMAIN). With OBO on, the app calls these APIs with the signed-in user's token, and Databricks "
+    "Apps cannot currently request the Pages or Domains API scopes for it, so the tool is unavailable "
+    "under OBO. With OBO off, the calls run as the app service principal."
 )
 
 # ---------------------------------------------------------------------------
