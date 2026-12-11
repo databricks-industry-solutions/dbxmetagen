@@ -2103,3 +2103,75 @@ class TestMultiTypeApply:
         con = f"ALTER TABLE {_T} ADD CONSTRAINT fk_a FOREIGN KEY (a) REFERENCES `c`.`s`.`p` (id);"
         to_apply, _, blocked = api_server._filter_stmts_by_policy([con, _TBL_COMMENT], "skip_existing", "block")
         assert to_apply == [con] and len(blocked) == 1
+
+
+# --------------------------------------------------------------------------- #
+# _read_uc_current: parallel information_schema reads that keep the user identity
+# --------------------------------------------------------------------------- #
+def _fake_uc_rows(sql):
+    if "information_schema.tables" in sql:
+        return [{"table_name": "t", "comment": "tbl desc"}]
+    if "information_schema.columns" in sql:
+        return [{"table_name": "t", "column_name": "a", "data_type": "string", "comment": "col a"},
+                {"table_name": "t", "column_name": "b", "data_type": "int", "comment": None}]
+    if "information_schema.table_tags" in sql:
+        return [{"table_name": "t", "tag_name": "owner", "tag_value": "team"}]
+    if "information_schema.column_tags" in sql:
+        return [{"table_name": "t", "column_name": "a", "tag_name": "data_classification", "tag_value": "pii"}]
+    return []
+
+
+class TestReadUcCurrentParallel:
+    def test_result_matches_sequential_shape(self, monkeypatch):
+        monkeypatch.setattr(api_server, "execute_sql", lambda sql, **k: _fake_uc_rows(sql))
+        out = api_server._read_uc_current(["c.s.t"])
+        ent = out["c.s.t"]
+        assert ent["exists"] is True and ent["comment"] == "tbl desc"
+        assert ent["tags"] == {"owner": "team"}
+        assert ent["columns"]["a"]["comment"] == "col a"
+        assert ent["columns"]["a"]["tags"] == {"data_classification": "pii"}
+        assert ent["columns"]["b"] == {"data_type": "int", "comment": None, "tags": {}, "certified": False}
+
+    def test_reads_run_concurrently(self, monkeypatch):
+        import threading
+        barrier = threading.Barrier(4, timeout=5)   # only passes if all 4 reads are in flight at once
+
+        def fake(sql, **k):
+            barrier.wait()
+            return _fake_uc_rows(sql)
+        monkeypatch.setattr(api_server, "execute_sql", fake)
+        assert api_server._read_uc_current(["c.s.t"])["c.s.t"]["comment"] == "tbl desc"
+
+    def test_every_read_keeps_the_callers_user_identity(self, monkeypatch):
+        """Under OBO the token lives in a ContextVar; worker threads must see the caller's value,
+        not fall back to the app service principal."""
+        seen = []
+        lock = __import__("threading").Lock()
+
+        def fake(sql, **k):
+            with lock:
+                seen.append(api_server._obo_token_var.get(None))
+            return _fake_uc_rows(sql)
+        monkeypatch.setattr(api_server, "execute_sql", fake)
+        token = api_server._obo_token_var.set("user-token-123")
+        try:
+            api_server._read_uc_current(["c.s.t", "c.other.u"])
+        finally:
+            api_server._obo_token_var.reset(token)
+        assert len(seen) == 8 and set(seen) == {"user-token-123"}
+
+    def test_one_failing_read_does_not_affect_the_others(self, monkeypatch):
+        def fake(sql, **k):
+            if "column_tags" in sql:
+                raise RuntimeError("no tag views in this catalog")
+            return _fake_uc_rows(sql)
+        monkeypatch.setattr(api_server, "execute_sql", fake)
+        ent = api_server._read_uc_current(["c.s.t"])["c.s.t"]
+        assert ent["comment"] == "tbl desc" and ent["columns"]["a"]["comment"] == "col a"
+        assert ent["columns"]["a"]["tags"] == {}
+
+    def test_no_tables_makes_no_queries(self, monkeypatch):
+        def boom(sql, **k):
+            raise AssertionError("no query expected")
+        monkeypatch.setattr(api_server, "execute_sql", boom)
+        assert api_server._read_uc_current([]) == {}

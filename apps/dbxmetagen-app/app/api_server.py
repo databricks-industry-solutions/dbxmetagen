@@ -13888,78 +13888,90 @@ def _read_uc_current(tables: list[str]) -> dict:
         groups.setdefault((cat, sch), []).append(tbl)
         out[ident] = {"comment": None, "tags": {}, "certified": False, "exists": False, "columns": {}}
 
-    for (cat, sch), tbls in groups.items():
-        in_list = ", ".join(_safe_sql_str(t) for t in tbls)
-        cat_lit = _safe_sql_str(cat)
-        sch_lit = _safe_sql_str(sch)
+    # The four information_schema reads per schema are independent, so run them all at once.
+    # ContextThreadPoolExecutor copies the request context into each task, so every read
+    # still runs as the signed-in user under OBO (and against the active Deployment); a plain
+    # thread pool would silently fall back to the app service principal.
+    def _q_tables(cat_lit, sch_lit, in_list):
+        return (f"SELECT table_name, comment FROM system.information_schema.tables "
+                f"WHERE table_catalog = {cat_lit} AND table_schema = {sch_lit} "
+                f"AND table_name IN ({in_list})")
 
+    def _q_columns(cat_lit, sch_lit, in_list):
+        return (f"SELECT table_name, column_name, data_type, comment "
+                f"FROM system.information_schema.columns "
+                f"WHERE table_catalog = {cat_lit} AND table_schema = {sch_lit} "
+                f"AND table_name IN ({in_list})")
+
+    # Note: tag views use catalog_name/schema_name, not table_catalog.
+    def _q_table_tags(cat_lit, sch_lit, in_list):
+        return (f"SELECT table_name, tag_name, tag_value "
+                f"FROM system.information_schema.table_tags "
+                f"WHERE catalog_name = {cat_lit} AND schema_name = {sch_lit} "
+                f"AND table_name IN ({in_list})")
+
+    def _q_column_tags(cat_lit, sch_lit, in_list):
+        return (f"SELECT table_name, column_name, tag_name, tag_value "
+                f"FROM system.information_schema.column_tags "
+                f"WHERE catalog_name = {cat_lit} AND schema_name = {sch_lit} "
+                f"AND table_name IN ({in_list})")
+
+    reads = [("tables", _q_tables, "table comment"), ("columns", _q_columns, "column"),
+             ("table_tags", _q_table_tags, "table tag"), ("column_tags", _q_column_tags, "column tag")]
+
+    def _fetch(sql: str):
+        # Each read fails on its own (e.g. a federated catalog with no tag views): it then
+        # contributes nothing, exactly as the sequential version did.
+        try:
+            return execute_sql(sql) or [], None
+        except Exception as e:  # noqa: BLE001
+            return [], e
+
+    group_items = list(groups.items())
+    futures: dict = {}
+    if group_items:
+        with _xc.ContextThreadPoolExecutor(max_workers=min(8, 4 * len(group_items))) as pool:
+            for (cat, sch), tbls in group_items:
+                in_list = ", ".join(_safe_sql_str(t) for t in tbls)
+                cat_lit, sch_lit = _safe_sql_str(cat), _safe_sql_str(sch)
+                for name, build, _label in reads:
+                    futures[(cat, sch, name)] = pool.submit(_fetch, build(cat_lit, sch_lit, in_list))
+            results = {k: f.result() for k, f in futures.items()}
+    else:
+        results = {}
+
+    # Merge in the original order (tables, columns, table tags, column tags) so the result is
+    # identical to reading them one after another.
+    for (cat, sch), _tbls in group_items:
         def key(tbl: str, col: Optional[str] = None) -> str:
             return f"{cat}.{sch}.{tbl}" + (f".{col}" if col else "")
 
-        # Table comments + existence.
-        try:
-            for r in execute_sql(
-                f"SELECT table_name, comment FROM system.information_schema.tables "
-                f"WHERE table_catalog = {cat_lit} AND table_schema = {sch_lit} "
-                f"AND table_name IN ({in_list})"
-            ) or []:
+        for name, _build, label in reads:
+            rows, err = results[(cat, sch, name)]
+            if err is not None:
+                logger.debug("uc-current: %s read skipped for %s.%s: %s", label, cat, sch, err)
+                continue
+            for r in rows:
                 ent = out.get(key(r.get("table_name")))
-                if ent is not None:
+                if ent is None:
+                    continue
+                if name == "tables":
                     ent["exists"] = True
                     ent["comment"] = r.get("comment")
-        except Exception as e:
-            logger.debug("uc-current: table comment read skipped for %s.%s: %s", cat, sch, e)
-
-        # Column comments + types.
-        try:
-            for r in execute_sql(
-                f"SELECT table_name, column_name, data_type, comment "
-                f"FROM system.information_schema.columns "
-                f"WHERE table_catalog = {cat_lit} AND table_schema = {sch_lit} "
-                f"AND table_name IN ({in_list})"
-            ) or []:
-                ent = out.get(key(r.get("table_name")))
-                if ent is not None:
+                elif name == "columns":
                     ent["columns"][r.get("column_name")] = {
                         "data_type": r.get("data_type"),
                         "comment": r.get("comment"),
                         "tags": {},
                         "certified": False,
                     }
-        except Exception as e:
-            logger.debug("uc-current: column read skipped for %s.%s: %s", cat, sch, e)
-
-        # Table tags (note: tag views use catalog_name/schema_name, not table_catalog).
-        try:
-            for r in execute_sql(
-                f"SELECT table_name, tag_name, tag_value "
-                f"FROM system.information_schema.table_tags "
-                f"WHERE catalog_name = {cat_lit} AND schema_name = {sch_lit} "
-                f"AND table_name IN ({in_list})"
-            ) or []:
-                ent = out.get(key(r.get("table_name")))
-                if ent is not None:
+                elif name == "table_tags":
                     ent["tags"][r.get("tag_name")] = r.get("tag_value")
-        except Exception as e:
-            logger.debug("uc-current: table tag read skipped for %s.%s: %s", cat, sch, e)
-
-        # Column tags.
-        try:
-            for r in execute_sql(
-                f"SELECT table_name, column_name, tag_name, tag_value "
-                f"FROM system.information_schema.column_tags "
-                f"WHERE catalog_name = {cat_lit} AND schema_name = {sch_lit} "
-                f"AND table_name IN ({in_list})"
-            ) or []:
-                ent = out.get(key(r.get("table_name")))
-                if ent is None:
-                    continue
-                col = ent["columns"].setdefault(
-                    r.get("column_name"), {"data_type": None, "comment": None, "tags": {}, "certified": False}
-                )
-                col["tags"][r.get("tag_name")] = r.get("tag_value")
-        except Exception as e:
-            logger.debug("uc-current: column tag read skipped for %s.%s: %s", cat, sch, e)
+                else:
+                    col = ent["columns"].setdefault(
+                        r.get("column_name"), {"data_type": None, "comment": None, "tags": {}, "certified": False}
+                    )
+                    col["tags"][r.get("tag_name")] = r.get("tag_value")
 
     # Derive the certified flag from whatever tags we managed to read.
     for ent in out.values():
