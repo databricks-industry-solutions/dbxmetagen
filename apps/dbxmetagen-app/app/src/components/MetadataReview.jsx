@@ -730,7 +730,7 @@ function ReviewEditor() {
     setExportLoading(true); setExportResult(null)
     try {
       const res = await apiFetch('/api/metadata/export-volume', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ tables: tableNames, format: fmt, include_columns: true, metadata_type: ddlCategory }) })
+        body: JSON.stringify({ tables: tableNames, format: fmt, include_columns: true }) })
       const j = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(j.detail || res.status)
       setExportResult({ ok: true, path: j.path, rows: j.rows })
@@ -1181,6 +1181,42 @@ function ReviewEditor() {
         ) : null
       })()}
 
+      {/* Offline review: export the review data to a spreadsheet, edit, and import it back.
+          These work on dbxmetagen's review data (not Unity Catalog) and cover every metadata
+          type, so they live here rather than under Export & Apply's type selection. */}
+      {(
+        <div className="card p-4 space-y-2">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-700 dark:text-slate-200">Offline review (spreadsheet)</h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Export the review data for the loaded tables (descriptions, domains and sensitivity classifications) to edit outside the app, then import it back.
+              Importing updates the review data only. Use <strong>Generate &amp; Apply DDL</strong> to write the changes to Unity Catalog.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <button onClick={() => exportVolume('tsv')} disabled={exportLoading || reviewData.length === 0} className="px-4 py-1.5 bg-dbx-oat dark:bg-dbx-navy-500 text-slate-700 dark:text-slate-200 rounded-lg text-sm font-medium hover:bg-dbx-oat-dark dark:hover:bg-dbx-navy-400 disabled:opacity-50">Export TSV</button>
+            <button onClick={() => exportVolume('excel')} disabled={exportLoading || reviewData.length === 0} className="px-4 py-1.5 bg-dbx-oat dark:bg-dbx-navy-500 text-slate-700 dark:text-slate-200 rounded-lg text-sm font-medium hover:bg-dbx-oat-dark dark:hover:bg-dbx-navy-400 disabled:opacity-50">Export Excel</button>
+            <span className="border-l border-slate-300 dark:border-dbx-navy-400/40 h-6" />
+            <button onClick={openVolumeBrowser} disabled={importLoading} className="px-4 py-1.5 bg-slate-600 text-white rounded-lg text-sm font-medium hover:bg-slate-700 disabled:opacity-50">Import from Volume</button>
+            <label className={`px-4 py-1.5 bg-slate-600 text-white rounded-lg text-sm font-medium hover:bg-slate-700 cursor-pointer ${importLoading ? 'opacity-50 pointer-events-none' : ''}`}>
+              Upload File
+              <input type="file" accept=".tsv,.xlsx,.xls" onChange={importUpload} className="hidden" />
+            </label>
+            {importLoading && <span className="text-sm text-slate-500 dark:text-slate-400">Importing…</span>}
+            {reviewData.length === 0 && <span className="text-xs text-slate-400 dark:text-slate-500">Load tables to export their review data. Import works any time.</span>}
+          </div>
+          {exportResult && (exportResult.ok
+            ? <p className="text-sm text-green-600">Exported {exportResult.rows} rows to <span className="font-mono text-xs">{exportResult.path}</span></p>
+            : <p className="text-sm text-red-600">{errMsg(exportResult.detail)}</p>)}
+          {importResult && (importResult.ok
+            ? <p className="text-sm text-green-600">
+                Imported {importResult.total_rows} rows: {importResult.tables_updated} tables, {importResult.columns_updated} columns updated{importResult.skipped ? `, ${importResult.skipped} skipped` : ''}{importResult.saved_to ? ` (saved to ${importResult.saved_to})` : ''}.
+                <span className="text-slate-500 dark:text-slate-400"> Not yet in Unity Catalog: use <button onClick={() => scrollToRef(exportApplyRef)} className="underline hover:text-dbx-teal">Generate &amp; Apply DDL</button> to write them.</span>
+              </p>
+            : <p className="text-sm text-red-600">Import failed: {errMsg(importResult.detail)}</p>)}
+        </div>
+      )}
+
       {/* Result Filters */}
       {reviewData.length > 0 && (
         <div ref={resultsTopRef} className="card p-3 flex flex-wrap items-center gap-3 scroll-mt-4">
@@ -1234,6 +1270,7 @@ function ReviewEditor() {
           )}
         </div>
       )}
+
 
       {/* Combined Data View */}
       {reviewData.length > 0 && (
@@ -2076,25 +2113,19 @@ function ReviewEditor() {
             )}
             <span className="text-[10px] text-slate-400 dark:text-slate-500" title="Apply DDL will execute ALTER TABLE / COMMENT ON statements against your Unity Catalog tables">Apply writes comments and tags to your tables</span>
           </div>
-          <p className="text-[11px] font-medium uppercase tracking-wide text-slate-400 dark:text-slate-500 pt-1">Review files &amp; other actions</p>
+          {govTags.enabled && (<>
+          <p className="text-[11px] font-medium uppercase tracking-wide text-slate-400 dark:text-slate-500 pt-1">Other actions</p>
           <div className="flex flex-wrap items-center gap-3">
-            {govTags.enabled && (
+            {(
               <button onClick={publishGovernedTags} disabled={govBusy}
                 title={`Publish the domain as the native UC governed tag "${govTags.key}" (value = domain or domain/subdomain) so tables join UC Domains / the semantic layer. Separate from the ungoverned Domain Tags above; those are unchanged.`}
                 className="px-4 py-1.5 bg-dbx-teal text-white rounded-lg text-sm font-medium hover:bg-teal-700 disabled:opacity-50">
                 {govBusy ? 'Publishing…' : 'Publish governed tags'}
               </button>
             )}
-            <button onClick={() => exportVolume('tsv')} disabled={exportLoading} className="px-4 py-1.5 bg-dbx-oat dark:bg-dbx-navy-500 text-slate-700 dark:text-slate-200 rounded-lg text-sm font-medium hover:bg-dbx-oat-dark dark:hover:bg-dbx-navy-400 disabled:opacity-50">Export TSV</button>
-            <button onClick={() => exportVolume('excel')} disabled={exportLoading} className="px-4 py-1.5 bg-dbx-oat dark:bg-dbx-navy-500 text-slate-700 dark:text-slate-200 rounded-lg text-sm font-medium hover:bg-dbx-oat-dark dark:hover:bg-dbx-navy-400 disabled:opacity-50">Export Excel</button>
-            <span className="border-l border-slate-300 h-6" />
-            <button onClick={openVolumeBrowser} disabled={importLoading} className="px-4 py-1.5 bg-slate-600 text-white rounded-lg text-sm font-medium hover:bg-slate-700 disabled:opacity-50">Import from Volume</button>
-            <label className={`px-4 py-1.5 bg-slate-600 text-white rounded-lg text-sm font-medium hover:bg-slate-700 cursor-pointer ${importLoading ? 'opacity-50 pointer-events-none' : ''}`}>
-              Upload File
-              <input type="file" accept=".tsv,.xlsx,.xls" onChange={importUpload} className="hidden" />
-            </label>
           </div>
-          {/* Results of the export / import / governed-tag buttons (not DDL). */}
+          </>)}
+          {/* Result of the governed-tag button (not DDL). */}
           {govResult && (govResult.error
             ? <p className="text-sm text-red-600">{govResult.error}</p>
             : govResult.status === 'noop'
@@ -2105,12 +2136,6 @@ function ReviewEditor() {
                   {govResult.capability_missing && <span className="text-amber-700 dark:text-amber-300"> {govResult.hint}</span>}
                 </p>
           )}
-          {exportResult && (exportResult.ok
-            ? <p className="text-sm text-green-600">Exported {exportResult.rows} rows to <span className="font-mono text-xs">{exportResult.path}</span></p>
-            : <p className="text-sm text-red-600">{errMsg(exportResult.detail)}</p>)}
-          {importResult && (importResult.ok
-            ? <p className="text-sm text-green-600">Imported {importResult.total_rows} rows: {importResult.tables_updated} tables, {importResult.columns_updated} columns updated{importResult.skipped ? `, ${importResult.skipped} skipped` : ''}{importResult.saved_to ? ` (saved to ${importResult.saved_to})` : ''}</p>
-            : <p className="text-sm text-red-600">Import failed: {errMsg(importResult.detail)}</p>)}
 
           {/* DDL outputs: two separate, labelled panels (stacked), one per action. */}
           {ddlError && (
@@ -2198,24 +2223,6 @@ function ReviewEditor() {
         )}
       </div>}
 
-      {/* Standalone import section (always visible) */}
-      {reviewData.length === 0 && (
-        <div className="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-600 p-4 shadow-sm space-y-3">
-          <h3 className="text-sm font-semibold text-slate-700 dark:text-slate-200">Import Reviewed Metadata</h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400">Import a previously exported and reviewed TSV or Excel file to update the knowledge base tables.</p>
-          <div className="flex items-center gap-3">
-            <button onClick={openVolumeBrowser} disabled={importLoading} className="px-4 py-1.5 bg-slate-600 text-white rounded-lg text-sm font-medium hover:bg-slate-700 disabled:opacity-50">Import from Volume</button>
-            <label className={`px-4 py-1.5 bg-slate-600 text-white rounded-lg text-sm font-medium hover:bg-slate-700 cursor-pointer ${importLoading ? 'opacity-50 pointer-events-none' : ''}`}>
-              Upload File
-              <input type="file" accept=".tsv,.xlsx,.xls" onChange={importUpload} className="hidden" />
-            </label>
-            {importLoading && <span className="text-sm text-slate-500">Importing...</span>}
-          </div>
-          {importResult && (importResult.ok
-            ? <p className="text-sm text-green-600">Imported {importResult.total_rows} rows: {importResult.tables_updated} tables, {importResult.columns_updated} columns updated{importResult.skipped ? `, ${importResult.skipped} skipped` : ''}</p>
-            : <p className="text-sm text-red-600">Import failed: {errMsg(importResult.detail)}</p>)}
-        </div>
-      )}
 
       {/* Volume file browser modal */}
       {showVolumeBrowser && (
