@@ -2055,7 +2055,8 @@ class TestBackgroundApply:
             return []
         monkeypatch.setattr(api_server, "execute_sql", fake)
         skipped = [{"object": "c.s.t", "kind": "table_comment", "reason": "existing_comment"}]
-        api_server._run_apply_task("t1", [_TBL_COMMENT, _COL_A, _COL_B], [_COL_A, _COL_B], skipped, [], [])
+        # A column comment and a tag are separate calls (two column comments would be batched).
+        api_server._run_apply_task("t1", [_TBL_COMMENT, _COL_A, _TAG_A], [_COL_A, _TAG_A], skipped, [], [])
         t = tasks["t1"]
         assert snapshots == [0, 1]       # progress advanced between statements
         assert t["status"] == "done" and t["done"] == 2 and t["applied"] == 2
@@ -2296,3 +2297,73 @@ class TestProcessingIssues:
 
         monkeypatch.setattr(api_server, "execute_sql", boom)
         assert api_server._processing_issues_for_runs("5") == {}
+
+
+# --------------------------------------------------------------------------- #
+# Batched column comments: COMMENT ON TABLE t COLUMN (c IS '...', ...)
+# --------------------------------------------------------------------------- #
+def _col_comment(col, text="d", table=_T):
+    return f'COMMENT ON COLUMN {table}.`{col}` IS "{text}";'
+
+
+class TestBatchedColumnComments:
+    def test_parse_column_comment(self):
+        assert api_server._parse_column_comment(_col_comment("a", "has IS and ; inside")) == (
+            _T, "`a`", '"has IS and ; inside"')
+        assert api_server._parse_column_comment("COMMENT ON COLUMN t.a IS 'x';") is None   # not 3-part backticked
+        assert api_server._parse_column_comment(_TBL_COMMENT) is None
+
+    def test_one_statement_per_table(self, monkeypatch):
+        ran = []
+        monkeypatch.setattr(api_server, "execute_sql", lambda sql, **k: ran.append(sql) or [])
+        other = "`c`.`s`.`u`"
+        stmts = [_col_comment("a"), _col_comment("b"), _col_comment("x", table=other), _col_comment("y", table=other)]
+        seen = []
+        applied, errors = api_server._execute_stmts_batched(stmts, on_progress=seen.append)
+        assert (applied, errors) == (4, [])
+        assert ran == [f'COMMENT ON TABLE {_T} COLUMN (`a` IS "d", `b` IS "d")',
+                       f'COMMENT ON TABLE {other} COLUMN (`x` IS "d", `y` IS "d")']
+        assert sum(seen) == 4
+
+    def test_chunks_large_tables(self, monkeypatch):
+        monkeypatch.setattr(api_server, "_COMMENT_BATCH_SIZE", 2)
+        ran = []
+        monkeypatch.setattr(api_server, "execute_sql", lambda sql, **k: ran.append(sql) or [])
+        applied, _ = api_server._execute_stmts_batched([_col_comment(f"c{i}") for i in range(5)])
+        assert applied == 5
+        assert [r.count(" IS ") for r in ran] == [2, 2, 1]        # 2 + 2 batched, last one on its own
+        assert ran[-1].startswith("COMMENT ON COLUMN")
+
+    def test_failed_batch_falls_back_with_per_statement_errors(self, monkeypatch):
+        def fake(sql, **k):
+            if sql.startswith("COMMENT ON TABLE"):
+                raise RuntimeError("PARSE_SYNTAX_ERROR (older runtime)")
+            if "`b`" in sql:
+                raise RuntimeError("MODIFY privilege required")
+            return []
+        monkeypatch.setattr(api_server, "execute_sql", fake)
+        seen = []
+        applied, errors = api_server._execute_stmts_batched(
+            [_col_comment("a"), _col_comment("b"), _col_comment("c")], on_progress=seen.append)
+        assert applied == 2
+        assert len(errors) == 1 and "`b`" in errors[0]["statement"] and "MODIFY" in errors[0]["error"]
+        assert sum(seen) == 3
+
+    def test_duplicate_column_runs_one_by_one(self, monkeypatch):
+        ran = []
+        monkeypatch.setattr(api_server, "execute_sql", lambda sql, **k: ran.append(sql) or [])
+        applied, _ = api_server._execute_stmts_batched([_col_comment("a", "v1"), _col_comment("a", "v2")])
+        assert applied == 2 and all(r.startswith("COMMENT ON COLUMN") for r in ran)
+
+    def test_batch_false_keeps_one_statement_each(self, monkeypatch):
+        ran = []
+        monkeypatch.setattr(api_server, "execute_sql", lambda sql, **k: ran.append(sql) or [])
+        api_server._execute_stmts_batched([_col_comment("a"), _col_comment("b")], batch=False)
+        assert len(ran) == 2
+
+    def test_apply_log_marks_batched_comments_applied(self, monkeypatch):
+        monkeypatch.setattr(api_server, "execute_sql", lambda sql, **k: [])
+        stmts = [_col_comment("a"), _col_comment("b")]
+        applied, errors = api_server._execute_stmts_batched(stmts)
+        log, _ = api_server._build_apply_log(stmts, stmts, errors, [], [])
+        assert [e["outcome"] for e in log] == ["applied", "applied"]
