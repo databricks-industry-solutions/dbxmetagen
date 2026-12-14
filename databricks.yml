@@ -32,6 +32,19 @@ sync:
     - apps/dbxmetagen-app/app/requirements.txt
     - apps/dbxmetagen-app/app/dbxmetagen-*.whl
     - tests/data/**
+  # The include globs above are NOT anchored to the bundle root: `tests/data/**`
+  # and `.../src/dist/**` also match copies nested inside local virtualenvs
+  # (site-packages/*/tests/data) and agent/git worktrees, which re-includes
+  # thousands of git-ignored files. Exclude wins over include, so drop those
+  # trees explicitly.
+  exclude:
+    - .venv/**
+    - "**/.venv/**"
+    - "**/site-packages/**"
+    - "**/node_modules/**"
+    - .claude/**
+    - .scratch/**
+    - .uat/**
 
 include:
   - resources/jobs/*.yml
