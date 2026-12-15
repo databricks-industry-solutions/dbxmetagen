@@ -1884,6 +1884,299 @@ class TestCustomerContextQuoteSafety:
         assert bound["priority"] == "7"  # bound as string, CAST in SQL
 
 
+# --------------------------------------------------------------------------- #
+# Export & Apply: preview UC state, shared skip rule, apply log
+# --------------------------------------------------------------------------- #
+_T = "`c`.`s`.`t`"
+_TBL_COMMENT = f'COMMENT ON TABLE {_T} IS "table desc";'
+_COL_A = f'COMMENT ON COLUMN {_T}.`a` IS "desc a";'
+_COL_B = f'COMMENT ON COLUMN {_T}.`b` IS "desc b";'
+_TAG_A = f"ALTER TABLE {_T} ALTER COLUMN `a` SET TAGS ('data_classification' = 'pii');"
+
+
+def _uc(table_comment=None, certified=False, cols=None):
+    return {"c.s.t": {"comment": table_comment, "certified": certified, "tags": {}, "exists": True,
+                      "columns": {k: {"comment": v, "certified": False, "tags": {}} for k, v in (cols or {}).items()}}}
+
+
+class TestStmtUcState:
+    def test_reports_existing_comments_and_certified(self, monkeypatch):
+        monkeypatch.setattr(api_server, "_read_uc_current",
+                            lambda tables: _uc(table_comment="keep me", cols={"a": "human", "b": ""}))
+        infos, err = api_server._stmt_uc_state([_TBL_COMMENT, _COL_A, _COL_B, _TAG_A])
+        assert err is None
+        assert [(i["object"], i["kind"], i["has_existing_comment"]) for i in infos] == [
+            ("c.s.t", "table_comment", True),
+            ("c.s.t.a", "column_comment", True),
+            ("c.s.t.b", "column_comment", False),
+            ("c.s.t.a", "column_tag", True),
+        ]
+        assert all(i["certified"] is False for i in infos)
+
+    def test_certified_table_protects_its_columns(self, monkeypatch):
+        monkeypatch.setattr(api_server, "_read_uc_current", lambda tables: _uc(certified=True, cols={"a": None}))
+        infos, _ = api_server._stmt_uc_state([_COL_A])
+        assert infos[0]["certified"] is True
+
+    def test_unparsed_statement_is_none(self, monkeypatch):
+        monkeypatch.setattr(api_server, "_read_uc_current", lambda tables: {})
+        infos, _ = api_server._stmt_uc_state(["SELECT 1;"])
+        assert infos == [None]
+
+    def test_read_failure_fails_open_with_unknown_state(self, monkeypatch):
+        def boom(tables):
+            raise RuntimeError("no access to information_schema")
+        monkeypatch.setattr(api_server, "_read_uc_current", boom)
+        infos, err = api_server._stmt_uc_state([_COL_A])
+        assert "no access" in err
+        assert infos[0]["has_existing_comment"] is None and infos[0]["certified"] is None
+
+
+class TestStmtPolicyOutcome:
+    def _info(self, kind="column_comment", existing=True, certified=False):
+        return {"object": "c.s.t.a", "kind": kind, "has_existing_comment": existing, "certified": certified}
+
+    def test_rules(self):
+        o = api_server._stmt_policy_outcome
+        assert o(self._info(), skip_existing=False, block_certified=False) == "apply"
+        assert o(self._info(), skip_existing=True, block_certified=False) == "skipped"
+        assert o(self._info(existing=False), skip_existing=True, block_certified=False) == "apply"
+        assert o(self._info(certified=True), skip_existing=False, block_certified=True) == "blocked"
+        # certified wins over existing-comment
+        assert o(self._info(certified=True), skip_existing=True, block_certified=True) == "blocked"
+        # keep-existing never applies to tags
+        assert o(self._info(kind="column_tag"), skip_existing=True, block_certified=False) == "apply"
+        # unparsed / unknown state always applies
+        assert o(None, skip_existing=True, block_certified=True) == "apply"
+        assert o(self._info(existing=None), skip_existing=True, block_certified=False) == "apply"
+
+
+class TestFilterStmtsByPolicy:
+    def test_fast_path_skips_uc_read(self, monkeypatch):
+        monkeypatch.setattr(api_server, "_DEPLOY_CERT_POLICY", "warn")
+        def boom(tables):
+            raise AssertionError("should not read UC")
+        monkeypatch.setattr(api_server, "_read_uc_current", boom)
+        assert api_server._filter_stmts_by_policy([_COL_A], "overwrite", "allow") == ([_COL_A], [], [])
+
+    def test_skip_existing_keeps_human_comments(self, monkeypatch):
+        monkeypatch.setattr(api_server, "_DEPLOY_CERT_POLICY", "warn")
+        monkeypatch.setattr(api_server, "_read_uc_current", lambda tables: _uc(cols={"a": "human", "b": None}))
+        to_apply, skipped, blocked = api_server._filter_stmts_by_policy([_COL_A, _COL_B, _TAG_A], "skip_existing", "allow")
+        assert to_apply == [_COL_B, _TAG_A]
+        assert skipped == [{"object": "c.s.t.a", "kind": "column_comment", "reason": "existing_comment"}]
+        assert blocked == []
+
+    def test_reads_uc_live_at_apply_time(self, monkeypatch):
+        """Apply must act on the state at apply time, not whatever the preview saw."""
+        monkeypatch.setattr(api_server, "_DEPLOY_CERT_POLICY", "warn")
+        state = {"a": None}
+        monkeypatch.setattr(api_server, "_read_uc_current", lambda tables: _uc(cols=dict(state)))
+        assert api_server._filter_stmts_by_policy([_COL_A], "skip_existing", "allow")[0] == [_COL_A]
+        state["a"] = "someone wrote this after the preview"
+        assert api_server._filter_stmts_by_policy([_COL_A], "skip_existing", "allow")[0] == []
+
+    def test_deploy_block_policy_blocks_certified(self, monkeypatch):
+        monkeypatch.setattr(api_server, "_DEPLOY_CERT_POLICY", "block")
+        monkeypatch.setattr(api_server, "_read_uc_current", lambda tables: _uc(certified=True))
+        to_apply, skipped, blocked = api_server._filter_stmts_by_policy([_TBL_COMMENT], "overwrite", "allow")
+        assert to_apply == [] and blocked[0]["reason"] == "certified"
+
+    def test_uc_read_failure_applies_everything(self, monkeypatch):
+        monkeypatch.setattr(api_server, "_DEPLOY_CERT_POLICY", "warn")
+        def boom(tables):
+            raise RuntimeError("boom")
+        monkeypatch.setattr(api_server, "_read_uc_current", boom)
+        assert api_server._filter_stmts_by_policy([_COL_A], "skip_existing", "block") == ([_COL_A], [], [])
+
+
+class TestBuildApplyLog:
+    def test_outcomes_per_statement(self):
+        stmts = [_TBL_COMMENT, _COL_A, _COL_B, _TAG_A, "-- nothing"]
+        errors = [{"statement": _TAG_A.rstrip(";").strip()[:200], "error": "PERMISSION_DENIED"}]
+        skipped = [{"object": "c.s.t.a", "kind": "column_comment", "reason": "existing_comment"}]
+        blocked = [{"object": "c.s.t", "kind": "table_comment", "reason": "certified"}]
+        log, omitted = api_server._build_apply_log(stmts, [_COL_B, _TAG_A], errors, skipped, blocked)
+        assert omitted == 0
+        assert [(e["object"], e["outcome"]) for e in log] == [
+            ("c.s.t", "blocked"), ("c.s.t.a", "skipped"), ("c.s.t.b", "applied"), ("c.s.t.a", "error"),
+        ]
+        assert log[3]["error"] == "PERMISSION_DENIED"
+        assert all(not e["statement"].endswith(";") for e in log)
+
+    def test_caps_long_logs(self, monkeypatch):
+        monkeypatch.setattr(api_server, "_APPLY_LOG_MAX", 2)
+        stmts = [f'COMMENT ON COLUMN {_T}.`c{i}` IS "d";' for i in range(5)]
+        log, omitted = api_server._build_apply_log(stmts, stmts, [], [], [])
+        assert len(log) == 2 and omitted == 3
+
+
+class TestBackgroundApply:
+    def test_executor_reports_progress_per_statement(self, monkeypatch):
+        ran = []
+        monkeypatch.setattr(api_server, "execute_sql", lambda sql, **k: ran.append(sql) or [])
+        seen = []
+        applied, errors = api_server._execute_stmts_batched(
+            [_TBL_COMMENT, _COL_A, _COL_B, "-- skip me"], batch=True, on_progress=seen.append)
+        assert (applied, errors) == (3, [])
+        assert sum(seen) == 3          # comment lines don't count
+
+    def test_executor_reports_batched_groups_and_failures(self, monkeypatch):
+        tag_b = f"ALTER TABLE {_T} ALTER COLUMN `b` SET TAGS ('data_classification' = 'pii');"
+
+        def fake(sql, **k):
+            if "ALTER COLUMN `a`" in sql and "ALTER COLUMN `b`" in sql:
+                raise RuntimeError("batch rejected")   # forces per-statement fallback
+            if "`b`" in sql:
+                raise RuntimeError("PERMISSION_DENIED on tag")
+            return []
+        monkeypatch.setattr(api_server, "execute_sql", fake)
+        seen = []
+        applied, errors = api_server._execute_stmts_batched([_TAG_A, tag_b], batch=True, on_progress=seen.append)
+        assert applied == 1 and len(errors) == 1
+        assert sum(seen) == 2          # both attempted, one failed
+
+    def test_progress_callback_errors_never_break_apply(self, monkeypatch):
+        monkeypatch.setattr(api_server, "execute_sql", lambda sql, **k: [])
+        def bad(n):
+            raise RuntimeError("ui gone")
+        assert api_server._execute_stmts_batched([_COL_A], on_progress=bad) == (1, [])
+
+    def test_count_executable(self):
+        assert api_server._count_executable([_COL_A, "  ", "-- note", _COL_B]) == 2
+
+    def test_worker_tracks_progress_and_finishes_with_log(self, monkeypatch):
+        tasks = {"t1": {"status": "running", "total": 2, "done": 0}}
+        monkeypatch.setattr(api_server, "_apply_ddl_tasks", tasks)
+        snapshots = []
+
+        def fake(sql, **k):
+            snapshots.append(tasks["t1"]["done"])
+            return []
+        monkeypatch.setattr(api_server, "execute_sql", fake)
+        skipped = [{"object": "c.s.t", "kind": "table_comment", "reason": "existing_comment"}]
+        api_server._run_apply_task("t1", [_TBL_COMMENT, _COL_A, _COL_B], [_COL_A, _COL_B], skipped, [], [])
+        t = tasks["t1"]
+        assert snapshots == [0, 1]       # progress advanced between statements
+        assert t["status"] == "done" and t["done"] == 2 and t["applied"] == 2
+        assert [e["outcome"] for e in t["log"]] == ["skipped", "applied", "applied"]
+        assert t["errors"] is None and t["skipped"] == skipped
+
+    def test_worker_records_failure(self, monkeypatch):
+        tasks = {"t2": {"status": "running", "total": 1, "done": 0}}
+        monkeypatch.setattr(api_server, "_apply_ddl_tasks", tasks)
+        def boom(*a, **k):
+            raise RuntimeError("warehouse stopped")
+        monkeypatch.setattr(api_server, "_execute_stmts_batched", boom)
+        api_server._run_apply_task("t2", [_COL_A], [_COL_A], [], [], [])
+        assert tasks["t2"]["status"] == "error" and "warehouse stopped" in tasks["t2"]["error"]
+
+
+class TestMultiTypeApply:
+    def test_flatten_sections_keeps_order_and_labels(self):
+        stmts, labels = api_server._flatten_sections(
+            {"comments": [_TBL_COMMENT, _COL_A], "fk_tags": [_TAG_A], "domain": []})
+        assert stmts == [_TBL_COMMENT, _COL_A, _TAG_A]
+        assert labels == ["comments", "comments", "fk_tags"]
+
+    def test_apply_log_carries_sections(self):
+        stmts = [_COL_A, _TAG_A]
+        log, _ = api_server._build_apply_log(stmts, stmts, [], [], [], sections=["comments", "sensitivity"])
+        assert [e["section"] for e in log] == ["comments", "sensitivity"]
+
+    def test_apply_log_without_sections_is_unchanged(self):
+        log, _ = api_server._build_apply_log([_COL_A], [_COL_A], [], [], [])
+        assert "section" not in log[0]
+
+    def test_worker_passes_sections_to_log(self, monkeypatch):
+        tasks = {"t3": {"status": "running", "total": 2, "done": 0}}
+        monkeypatch.setattr(api_server, "_apply_ddl_tasks", tasks)
+        monkeypatch.setattr(api_server, "execute_sql", lambda sql, **k: [])
+        api_server._run_apply_task("t3", [_COL_A, _TAG_A], [_COL_A, _TAG_A], [], [], [],
+                                   sections=["comments", "ontology"])
+        assert [e["section"] for e in tasks["t3"]["log"]] == ["comments", "ontology"]
+
+    def test_constraint_statements_always_apply(self, monkeypatch):
+        """FK constraints aren't parseable targets: the gate never drops them (fail open)."""
+        monkeypatch.setattr(api_server, "_DEPLOY_CERT_POLICY", "block")
+        monkeypatch.setattr(api_server, "_read_uc_current", lambda tables: _uc(certified=True))
+        con = f"ALTER TABLE {_T} ADD CONSTRAINT fk_a FOREIGN KEY (a) REFERENCES `c`.`s`.`p` (id);"
+        to_apply, _, blocked = api_server._filter_stmts_by_policy([con, _TBL_COMMENT], "skip_existing", "block")
+        assert to_apply == [con] and len(blocked) == 1
+
+
+# --------------------------------------------------------------------------- #
+# _read_uc_current: parallel information_schema reads that keep the user identity
+# --------------------------------------------------------------------------- #
+def _fake_uc_rows(sql):
+    if "information_schema.tables" in sql:
+        return [{"table_name": "t", "comment": "tbl desc"}]
+    if "information_schema.columns" in sql:
+        return [{"table_name": "t", "column_name": "a", "data_type": "string", "comment": "col a"},
+                {"table_name": "t", "column_name": "b", "data_type": "int", "comment": None}]
+    if "information_schema.table_tags" in sql:
+        return [{"table_name": "t", "tag_name": "owner", "tag_value": "team"}]
+    if "information_schema.column_tags" in sql:
+        return [{"table_name": "t", "column_name": "a", "tag_name": "data_classification", "tag_value": "pii"}]
+    return []
+
+
+class TestReadUcCurrentParallel:
+    def test_result_matches_sequential_shape(self, monkeypatch):
+        monkeypatch.setattr(api_server, "execute_sql", lambda sql, **k: _fake_uc_rows(sql))
+        out = api_server._read_uc_current(["c.s.t"])
+        ent = out["c.s.t"]
+        assert ent["exists"] is True and ent["comment"] == "tbl desc"
+        assert ent["tags"] == {"owner": "team"}
+        assert ent["columns"]["a"]["comment"] == "col a"
+        assert ent["columns"]["a"]["tags"] == {"data_classification": "pii"}
+        assert ent["columns"]["b"] == {"data_type": "int", "comment": None, "tags": {}, "certified": False}
+
+    def test_reads_run_concurrently(self, monkeypatch):
+        import threading
+        barrier = threading.Barrier(4, timeout=5)   # only passes if all 4 reads are in flight at once
+
+        def fake(sql, **k):
+            barrier.wait()
+            return _fake_uc_rows(sql)
+        monkeypatch.setattr(api_server, "execute_sql", fake)
+        assert api_server._read_uc_current(["c.s.t"])["c.s.t"]["comment"] == "tbl desc"
+
+    def test_every_read_keeps_the_callers_user_identity(self, monkeypatch):
+        """Under OBO the token lives in a ContextVar; worker threads must see the caller's value,
+        not fall back to the app service principal."""
+        seen = []
+        lock = __import__("threading").Lock()
+
+        def fake(sql, **k):
+            with lock:
+                seen.append(api_server._obo_token_var.get(None))
+            return _fake_uc_rows(sql)
+        monkeypatch.setattr(api_server, "execute_sql", fake)
+        token = api_server._obo_token_var.set("user-token-123")
+        try:
+            api_server._read_uc_current(["c.s.t", "c.other.u"])
+        finally:
+            api_server._obo_token_var.reset(token)
+        assert len(seen) == 8 and set(seen) == {"user-token-123"}
+
+    def test_one_failing_read_does_not_affect_the_others(self, monkeypatch):
+        def fake(sql, **k):
+            if "column_tags" in sql:
+                raise RuntimeError("no tag views in this catalog")
+            return _fake_uc_rows(sql)
+        monkeypatch.setattr(api_server, "execute_sql", fake)
+        ent = api_server._read_uc_current(["c.s.t"])["c.s.t"]
+        assert ent["comment"] == "tbl desc" and ent["columns"]["a"]["comment"] == "col a"
+        assert ent["columns"]["a"]["tags"] == {}
+
+    def test_no_tables_makes_no_queries(self, monkeypatch):
+        def boom(sql, **k):
+            raise AssertionError("no query expected")
+        monkeypatch.setattr(api_server, "execute_sql", boom)
+        assert api_server._read_uc_current([]) == {}
+
+
 # ---------------------------------------------------------------------------
 # /api/metadata/processing-issues: per-run failed / partial tables
 # ---------------------------------------------------------------------------

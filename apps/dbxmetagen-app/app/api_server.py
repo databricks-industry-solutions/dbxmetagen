@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import yaml
 from collections import Counter
-from typing import Any, Optional, Union
+from typing import Any, Callable, Optional, Union
 from contextlib import asynccontextmanager
 
 from cachetools import TTLCache, cached
@@ -2416,6 +2416,12 @@ class GenerateDDLBody(BaseModel):
     subdomain_tag_key: Optional[str] = None
     sensitivity_tag_key: Optional[str] = None
     sensitivity_type_tag_key: Optional[str] = None
+    # Preview only: also return each statement's current UC state (existing comment,
+    # certified) so the UI can show what apply would skip without another request.
+    include_uc_state: Optional[bool] = False
+    # Save the generated SQL to the output volume (default, unchanged for API callers). The
+    # bundle turns this off for its internal per-type calls and saves one combined script.
+    save_to_volume: Optional[bool] = True
 
 
 def _table_where(identifiers: list[str]) -> str:
@@ -2515,7 +2521,7 @@ def generate_ddl(body: GenerateDDLBody):
     )
 
     vol_path = None
-    if stmts:
+    if stmts and getattr(body, "save_to_volume", True) is not False:
         from datetime import datetime
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         current_date = datetime.now().strftime("%Y%m%d")
@@ -2534,7 +2540,14 @@ def generate_ddl(body: GenerateDDLBody):
             logger.warning("Failed to write DDL to volume: %s", e)
             vol_path = None
 
-    return {"sql": sql, "statements": stmts, "volume_path": vol_path, "warnings": warnings if warnings else None}
+    result = {"sql": sql, "statements": stmts, "volume_path": vol_path, "warnings": warnings if warnings else None}
+    if getattr(body, "include_uc_state", False) and stmts:
+        from datetime import datetime, timezone
+        infos, check_error = _stmt_uc_state(stmts)
+        result["statement_info"] = infos
+        result["uc_checked_at"] = datetime.now(timezone.utc).isoformat()
+        result["uc_check_error"] = check_error
+    return result
 
 
 _GOVERNED_TAG_HINT = (
@@ -2546,14 +2559,24 @@ _GOVERNED_TAG_HINT = (
 
 def _execute_stmts_batched(
     stmts: list[str], batch: bool = True, timeout: int = 60,
+    on_progress: Optional[Callable[[int], None]] = None,
 ) -> tuple[int, list[dict]]:
     """Execute DDL stmts with table-level column-ALTER batching. Returns (applied, errors).
 
     When *batch* is True, column-level ALTER TABLEs for the same table are merged
     into a single statement. Falls back to per-statement execution on batch failure.
+    ``on_progress(n)`` is called after every n statements have been attempted
+    (applied or failed), so a background apply can report live progress.
     """
     applied = 0
     errors: list[dict] = []
+
+    def _progress(n: int) -> None:
+        if on_progress and n:
+            try:
+                on_progress(n)
+            except Exception:
+                logger.debug("apply progress callback failed", exc_info=True)
 
     def _run_one(sql: str) -> None:
         nonlocal applied
@@ -2570,6 +2593,7 @@ def _execute_stmts_batched(
                 detail["governed_tag"] = True
                 detail["hint"] = _GOVERNED_TAG_HINT
             errors.append(detail)
+        _progress(1)
 
     if not batch or len(stmts) <= 1:
         for s in stmts:
@@ -2604,6 +2628,7 @@ def _execute_stmts_batched(
                 batch_sql = f"ALTER TABLE {tbl} {', '.join(alter_clauses)};"
                 execute_sql(batch_sql, timeout=120)
                 applied += len(tbl_stmts)
+                _progress(len(tbl_stmts))
         except Exception:
             for s in tbl_stmts:
                 _run_one(s)
@@ -2636,6 +2661,62 @@ def _parse_ddl_target(stmt: str) -> Optional[dict]:
     return None
 
 
+def _stmt_uc_state(stmts: list[str]) -> tuple[list[Optional[dict]], Optional[str]]:
+    """Each statement's target object and its current UC state, in statement order.
+
+    Returns (infos, error). Each info is {object, kind, has_existing_comment, certified},
+    or None when the statement can't be parsed (it is then always applied). A certified
+    table also protects its columns (see _filter_stmts_by_policy). If the UC read fails,
+    error is set and the state fields are None: the caller must fail open.
+    """
+    parsed = [_parse_ddl_target(s) for s in stmts]
+    tables = sorted({p["table"] for p in parsed if p and p.get("table")})
+    current: dict = {}
+    error: Optional[str] = None
+    try:
+        current = _read_uc_current(tables) if tables else {}
+    except Exception as e:
+        logger.warning("UC state read failed: %s", e)
+        error = str(e)[:300]
+
+    infos: list[Optional[dict]] = []
+    for p in parsed:
+        if not p or not p.get("table"):
+            infos.append(None)
+            continue
+        col = p.get("column")
+        info = {"object": p["table"] + (f".{col}" if col else ""), "kind": p["kind"],
+                "has_existing_comment": None, "certified": None}
+        if error is None:
+            ent = current.get(p["table"]) or {}
+            if col:
+                cinfo = (ent.get("columns") or {}).get(col) or {}
+                cur_comment = cinfo.get("comment")
+                certified = bool(cinfo.get("certified")) or bool(ent.get("certified"))
+            else:
+                cur_comment, certified = ent.get("comment"), bool(ent.get("certified"))
+            info["has_existing_comment"] = bool((cur_comment or "").strip())
+            info["certified"] = certified
+        infos.append(info)
+    return infos, error
+
+
+def _stmt_policy_outcome(info: Optional[dict], skip_existing: bool, block_certified: bool) -> str:
+    """'apply', 'blocked' (certified) or 'skipped' (existing comment kept) for one statement.
+
+    The UI mirrors this rule to mark the preview (MetadataReview.jsx, previewOutcome);
+    keep the two in step. Unparsed statements and unknown state always apply (fail open).
+    """
+    if not info:
+        return "apply"
+    if block_certified and info.get("certified"):
+        return "blocked"
+    if (skip_existing and info.get("kind") in ("table_comment", "column_comment")
+            and info.get("has_existing_comment")):
+        return "skipped"
+    return "apply"
+
+
 def _filter_stmts_by_policy(
     stmts: list[str], conflict_mode: str, certified_policy: str,
 ) -> tuple[list[str], list[dict], list[dict]]:
@@ -2647,8 +2728,9 @@ def _filter_stmts_by_policy(
     - conflict_mode='skip_existing': skip COMMENT statements whose target already has
       a non-empty comment in UC (preserve the human/existing comment, #229.4/#247).
 
-    Fails OPEN: if nothing to gate, or the UC read errors, every statement is applied
-    (exactly the pre-C3 behavior) — a metadata hiccup never regresses a working apply.
+    Always reads UC live, so apply acts on the current state even if the preview was
+    generated earlier. Fails OPEN: if nothing to gate, or the UC read errors, every
+    statement is applied (exactly the pre-C3 behavior).
     """
     skip_existing = (conflict_mode or "overwrite").lower() == "skip_existing"
     # block is a HARD deploy-level gate: when variables.yml sets certified_apply_policy=block,
@@ -2660,43 +2742,135 @@ def _filter_stmts_by_policy(
     if not skip_existing and not block_certified:
         return list(stmts), [], []  # pure back-compat fast path — no UC read
 
-    parsed = [(s, _parse_ddl_target(s)) for s in stmts]
-    tables = sorted({p["table"] for _, p in parsed if p and p.get("table")})
-    try:
-        current = _read_uc_current(tables) if tables else {}
-    except Exception as e:
-        logger.warning("apply policy pre-check skipped (UC read failed): %s", e)
+    infos, error = _stmt_uc_state(stmts)
+    if error is not None:
+        logger.warning("apply policy pre-check skipped (UC read failed): %s", error)
         return list(stmts), [], []  # fail open
 
     to_apply: list[str] = []
     skipped: list[dict] = []
     blocked: list[dict] = []
-    for s, p in parsed:
-        if not p or not p.get("table"):
-            to_apply.append(s)
-            continue
-        ent = current.get(p["table"]) or {}
-        col = p.get("column")
-        if col:
-            cinfo = (ent.get("columns") or {}).get(col) or {}
-            # A certified TABLE protects its column comments too: certification is a
-            # table-level governed tag, so columns are (almost) never individually tagged
-            # certified. Without the table OR here, a certified table's column comments would
-            # be overwritten while its table comment is correctly blocked. Mirrors the library
-            # gate (certification.partition_ddls_by_certification).
-            cur_comment = cinfo.get("comment")
-            is_certified = bool(cinfo.get("certified")) or bool(ent.get("certified"))
+    for s, info in zip(stmts, infos):
+        outcome = _stmt_policy_outcome(info, skip_existing, block_certified)
+        if outcome == "blocked":
+            blocked.append({"object": info["object"], "kind": info["kind"], "reason": "certified"})
+        elif outcome == "skipped":
+            skipped.append({"object": info["object"], "kind": info["kind"], "reason": "existing_comment"})
         else:
-            cur_comment, is_certified = ent.get("comment"), bool(ent.get("certified"))
-        obj = p["table"] + (f".{col}" if col else "")
-        if block_certified and is_certified:
-            blocked.append({"object": obj, "kind": p["kind"], "reason": "certified"})
-            continue
-        if skip_existing and p["kind"] in ("table_comment", "column_comment") and (cur_comment or "").strip():
-            skipped.append({"object": obj, "kind": p["kind"], "reason": "existing_comment"})
-            continue
-        to_apply.append(s)
+            to_apply.append(s)
     return to_apply, skipped, blocked
+
+
+_APPLY_LOG_MAX = 2000
+
+
+def _build_apply_log(
+    stmts: list[str], to_apply: list[str], errors: list[dict],
+    skipped: list[dict], blocked: list[dict], sections: Optional[list[str]] = None,
+) -> tuple[list[dict], int]:
+    """One entry per generated statement: {statement, object, kind, outcome, error}.
+
+    outcome is 'applied', 'error', 'skipped' (existing comment kept) or 'blocked'
+    (certified). Returns (entries capped at _APPLY_LOG_MAX, number left out).
+    """
+    applied_set = set(to_apply)
+    err_by_stmt = {e.get("statement"): e.get("error") for e in errors}
+    kept = {(x["object"], x["kind"]): "skipped" for x in skipped}
+    kept.update({(x["object"], x["kind"]): "blocked" for x in blocked})
+    entries: list[dict] = []
+    for idx, s in enumerate(stmts):
+        clean = s.rstrip(";").strip()
+        if not clean or clean.startswith("--"):
+            continue
+        target = _parse_ddl_target(s) or {}
+        obj = (target.get("table") or "") + (f".{target['column']}" if target.get("column") else "")
+        kind = target.get("kind")
+        if s in applied_set:
+            err = err_by_stmt.get(clean[:200])
+            outcome = "error" if err is not None else "applied"
+        else:
+            outcome, err = kept.get((obj, kind), "skipped"), None
+        entry = {"statement": clean, "object": obj or None, "kind": kind,
+                 "outcome": outcome, "error": err}
+        if sections is not None and idx < len(sections):
+            entry["section"] = sections[idx]
+        entries.append(entry)
+    return entries[:_APPLY_LOG_MAX], max(len(entries) - _APPLY_LOG_MAX, 0)
+
+
+def _prepare_apply(body: "GenerateDDLBody", conflict_mode: str, certified_policy: str):
+    """Generate the statements and partition them against UC as it is *now*.
+    Returns (stmts, warnings, to_apply, skipped, blocked)."""
+    # Apply re-reads UC itself (_filter_stmts_by_policy), so skip the preview annotation.
+    body.include_uc_state = False
+    out = generate_ddl(body)
+    stmts = out.get("statements") or []
+    warnings = out.get("warnings") or []
+    to_apply, skipped, blocked = _filter_stmts_by_policy(stmts, conflict_mode, certified_policy)
+    return stmts, warnings, to_apply, skipped, blocked
+
+
+def _count_executable(stmts: list[str]) -> int:
+    """Statements the executor will actually run (blank lines and SQL comments are skipped)."""
+    return sum(1 for s in stmts if s.rstrip(";").strip() and not s.strip().startswith("--"))
+
+
+# Background applies for Export & Apply, polled by the UI for live progress. In memory
+# (like _bundle_apply_tasks): an app restart loses in-flight status, not the writes.
+_apply_ddl_tasks: TTLCache = TTLCache(maxsize=64, ttl=3600)
+
+
+def _run_apply_task(task_id: str, stmts: list[str], to_apply: list[str], skipped: list[dict],
+                    blocked: list[dict], warnings: list, batch: bool = True,
+                    sections: Optional[list[str]] = None) -> None:
+    """Background worker: run the statements, updating the task's progress as it goes."""
+    task = _apply_ddl_tasks[task_id]
+
+    def _advance(n: int) -> None:
+        task["done"] = task.get("done", 0) + n
+
+    try:
+        applied, errors = _execute_stmts_batched(to_apply, batch=batch, on_progress=_advance)
+        log, log_omitted = _build_apply_log(stmts, to_apply, errors, skipped, blocked, sections)
+        task.update({
+            "status": "done", "done": task.get("total", 0), "applied": applied,
+            "errors": errors or None, "skipped": skipped or None, "blocked": blocked or None,
+            "log": log, "log_omitted": log_omitted, "warnings": warnings or None,
+        })
+    except Exception as e:
+        logger.exception("background apply %s failed", task_id)
+        task.update({"status": "error", "error": _sanitize_sdk_error(e)})
+
+
+@app.post("/api/metadata/apply-ddl/start")
+def start_apply_ddl(
+    body: GenerateDDLBody, batch: bool = True,
+    conflict_mode: str = "overwrite", certified_policy: str = "block",
+):
+    """Start an Export & Apply run in the background and return straight away.
+
+    Same policy as /api/metadata/apply-ddl (UC is re-read now, at apply time), but large
+    applies no longer outlive the HTTP request: poll /api/metadata/apply-ddl/status/{id}.
+    """
+    from datetime import datetime, timezone
+    stmts, warnings, to_apply, skipped, blocked = _prepare_apply(body, conflict_mode, certified_policy)
+    task_id = str(_uuid.uuid4())[:12]
+    _apply_ddl_tasks[task_id] = {
+        "status": "running", "total": _count_executable(to_apply), "done": 0,
+        "skipped_count": len(skipped), "blocked_count": len(blocked),
+        "started_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _spawn_with_obo(_run_apply_task, args=(task_id, stmts, to_apply, skipped, blocked, warnings, batch))
+    return {"task_id": task_id, **_apply_ddl_tasks[task_id]}
+
+
+@app.get("/api/metadata/apply-ddl/status/{task_id}")
+def apply_ddl_status(task_id: str):
+    """Progress of a background Export & Apply run (see start_apply_ddl)."""
+    task = _apply_ddl_tasks.get(task_id)
+    if not task:
+        raise HTTPException(404, "Apply task not found (it may have expired or the app restarted)")
+    return task
 
 
 @app.post("/api/metadata/apply-ddl")
@@ -2711,12 +2885,10 @@ def apply_ddl(
     Defaults preserve behavior except that a *positively certified* object is now
     protected from overwrite by default (#221/#247); pass certified_policy=allow to
     override. Response adds `skipped`/`blocked` lists when the gate acts."""
-    out = generate_ddl(body)
-    stmts = out.get("statements") or []
-    warnings = out.get("warnings") or []
-    to_apply, skipped, blocked = _filter_stmts_by_policy(stmts, conflict_mode, certified_policy)
+    stmts, warnings, to_apply, skipped, blocked = _prepare_apply(body, conflict_mode, certified_policy)
     applied, errors = _execute_stmts_batched(to_apply, batch=batch)
-    result: dict = {"applied": applied}
+    log, log_omitted = _build_apply_log(stmts, to_apply, errors, skipped, blocked)
+    result: dict = {"applied": applied, "log": log, "log_omitted": log_omitted}
     if skipped:
         result["skipped"] = skipped
     if blocked:
@@ -2940,6 +3112,9 @@ class DDLBundleBody(BaseModel):
     subdomain_tag_key: Optional[str] = None
     sensitivity_tag_key: Optional[str] = None
     geo_tag_key: Optional[str] = None
+    sensitivity_type_tag_key: Optional[str] = None
+    # Preview only: also return each statement's current UC state (see generate_ddl).
+    include_uc_state: Optional[bool] = False
 
 
 @app.post("/api/metadata/generate-ddl-bundle")
@@ -2964,6 +3139,8 @@ def generate_ddl_bundle(body: DDLBundleBody):
                 domain_tag_key=body.domain_tag_key,
                 subdomain_tag_key=body.subdomain_tag_key,
                 sensitivity_tag_key=body.sensitivity_tag_key,
+                sensitivity_type_tag_key=getattr(body, "sensitivity_type_tag_key", None),
+                save_to_volume=False,  # the bundle saves one combined script below
             )
             core_out = generate_ddl(core_body)
             core_stmts = core_out.get("statements") or []
@@ -3044,14 +3221,65 @@ def generate_ddl_bundle(body: DDLBundleBody):
             logger.warning("Failed to write DDL bundle to volume: %s", e)
             vol_path = None
 
-    return {
+    flat_stmts, flat_sections = _flatten_sections(sections)
+    result = {
         "sql": sql,
         "sections": {k: v for k, v in sections.items() if v},
         "counts": {k: len(v) for k, v in sections.items()},
         "total_statements": total_count,
         "volume_path": vol_path,
         "warnings": warnings if warnings else None,
+        # Additive: the same statements in order, each with its section (type).
+        "statements": flat_stmts,
+        "statement_sections": flat_sections,
     }
+    if getattr(body, "include_uc_state", False) and flat_stmts:
+        from datetime import datetime, timezone
+        infos, check_error = _stmt_uc_state(flat_stmts)
+        result["statement_info"] = infos
+        result["uc_checked_at"] = datetime.now(timezone.utc).isoformat()
+        result["uc_check_error"] = check_error
+    return result
+
+
+def _flatten_sections(sections: dict[str, list[str]]) -> tuple[list[str], list[str]]:
+    """Bundle sections -> (statements in order, the section name of each)."""
+    stmts: list[str] = []
+    labels: list[str] = []
+    for name, sec_stmts in sections.items():
+        for st in sec_stmts or []:
+            stmts.append(st)
+            labels.append(name)
+    return stmts, labels
+
+
+@app.post("/api/metadata/apply-ddl-multi/start")
+def start_apply_ddl_multi(
+    body: DDLBundleBody, batch: bool = True,
+    conflict_mode: str = "overwrite", certified_policy: str = "block",
+):
+    """Start applying several metadata types (comments, domain, sensitivity, ontology, FK)
+    in the background, with the same policy as Export & Apply: UC is re-read now, "keep
+    existing" protects comments, certified assets are skipped per policy. Poll
+    /api/metadata/apply-ddl/status/{id}; log entries carry their section.
+
+    The older /api/metadata/apply-ddl-bundle endpoints are unchanged.
+    """
+    from datetime import datetime, timezone
+    body.include_uc_state = False
+    out = generate_ddl_bundle(body)
+    stmts, labels = out.get("statements") or [], out.get("statement_sections") or []
+    to_apply, skipped, blocked = _filter_stmts_by_policy(stmts, conflict_mode, certified_policy)
+    task_id = str(_uuid.uuid4())[:12]
+    _apply_ddl_tasks[task_id] = {
+        "status": "running", "total": _count_executable(to_apply), "done": 0,
+        "skipped_count": len(skipped), "blocked_count": len(blocked),
+        "started_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _spawn_with_obo(_run_apply_task, args=(task_id, stmts, to_apply, skipped, blocked,
+                                           out.get("warnings") or [], batch),
+                    kwargs={"sections": labels})
+    return {"task_id": task_id, **_apply_ddl_tasks[task_id]}
 
 
 _bundle_apply_tasks: TTLCache = TTLCache(maxsize=64, ttl=3600)
@@ -13807,78 +14035,90 @@ def _read_uc_current(tables: list[str]) -> dict:
         groups.setdefault((cat, sch), []).append(tbl)
         out[ident] = {"comment": None, "tags": {}, "certified": False, "exists": False, "columns": {}}
 
-    for (cat, sch), tbls in groups.items():
-        in_list = ", ".join(_safe_sql_str(t) for t in tbls)
-        cat_lit = _safe_sql_str(cat)
-        sch_lit = _safe_sql_str(sch)
+    # The four information_schema reads per schema are independent, so run them all at once.
+    # ContextThreadPoolExecutor copies the request context into each task, so every read
+    # still runs as the signed-in user under OBO (and against the active Deployment); a plain
+    # thread pool would silently fall back to the app service principal.
+    def _q_tables(cat_lit, sch_lit, in_list):
+        return (f"SELECT table_name, comment FROM system.information_schema.tables "
+                f"WHERE table_catalog = {cat_lit} AND table_schema = {sch_lit} "
+                f"AND table_name IN ({in_list})")
 
+    def _q_columns(cat_lit, sch_lit, in_list):
+        return (f"SELECT table_name, column_name, data_type, comment "
+                f"FROM system.information_schema.columns "
+                f"WHERE table_catalog = {cat_lit} AND table_schema = {sch_lit} "
+                f"AND table_name IN ({in_list})")
+
+    # Note: tag views use catalog_name/schema_name, not table_catalog.
+    def _q_table_tags(cat_lit, sch_lit, in_list):
+        return (f"SELECT table_name, tag_name, tag_value "
+                f"FROM system.information_schema.table_tags "
+                f"WHERE catalog_name = {cat_lit} AND schema_name = {sch_lit} "
+                f"AND table_name IN ({in_list})")
+
+    def _q_column_tags(cat_lit, sch_lit, in_list):
+        return (f"SELECT table_name, column_name, tag_name, tag_value "
+                f"FROM system.information_schema.column_tags "
+                f"WHERE catalog_name = {cat_lit} AND schema_name = {sch_lit} "
+                f"AND table_name IN ({in_list})")
+
+    reads = [("tables", _q_tables, "table comment"), ("columns", _q_columns, "column"),
+             ("table_tags", _q_table_tags, "table tag"), ("column_tags", _q_column_tags, "column tag")]
+
+    def _fetch(sql: str):
+        # Each read fails on its own (e.g. a federated catalog with no tag views): it then
+        # contributes nothing, exactly as the sequential version did.
+        try:
+            return execute_sql(sql) or [], None
+        except Exception as e:  # noqa: BLE001
+            return [], e
+
+    group_items = list(groups.items())
+    futures: dict = {}
+    if group_items:
+        with _xc.ContextThreadPoolExecutor(max_workers=min(8, 4 * len(group_items))) as pool:
+            for (cat, sch), tbls in group_items:
+                in_list = ", ".join(_safe_sql_str(t) for t in tbls)
+                cat_lit, sch_lit = _safe_sql_str(cat), _safe_sql_str(sch)
+                for name, build, _label in reads:
+                    futures[(cat, sch, name)] = pool.submit(_fetch, build(cat_lit, sch_lit, in_list))
+            results = {k: f.result() for k, f in futures.items()}
+    else:
+        results = {}
+
+    # Merge in the original order (tables, columns, table tags, column tags) so the result is
+    # identical to reading them one after another.
+    for (cat, sch), _tbls in group_items:
         def key(tbl: str, col: Optional[str] = None) -> str:
             return f"{cat}.{sch}.{tbl}" + (f".{col}" if col else "")
 
-        # Table comments + existence.
-        try:
-            for r in execute_sql(
-                f"SELECT table_name, comment FROM system.information_schema.tables "
-                f"WHERE table_catalog = {cat_lit} AND table_schema = {sch_lit} "
-                f"AND table_name IN ({in_list})"
-            ) or []:
+        for name, _build, label in reads:
+            rows, err = results[(cat, sch, name)]
+            if err is not None:
+                logger.debug("uc-current: %s read skipped for %s.%s: %s", label, cat, sch, err)
+                continue
+            for r in rows:
                 ent = out.get(key(r.get("table_name")))
-                if ent is not None:
+                if ent is None:
+                    continue
+                if name == "tables":
                     ent["exists"] = True
                     ent["comment"] = r.get("comment")
-        except Exception as e:
-            logger.debug("uc-current: table comment read skipped for %s.%s: %s", cat, sch, e)
-
-        # Column comments + types.
-        try:
-            for r in execute_sql(
-                f"SELECT table_name, column_name, data_type, comment "
-                f"FROM system.information_schema.columns "
-                f"WHERE table_catalog = {cat_lit} AND table_schema = {sch_lit} "
-                f"AND table_name IN ({in_list})"
-            ) or []:
-                ent = out.get(key(r.get("table_name")))
-                if ent is not None:
+                elif name == "columns":
                     ent["columns"][r.get("column_name")] = {
                         "data_type": r.get("data_type"),
                         "comment": r.get("comment"),
                         "tags": {},
                         "certified": False,
                     }
-        except Exception as e:
-            logger.debug("uc-current: column read skipped for %s.%s: %s", cat, sch, e)
-
-        # Table tags (note: tag views use catalog_name/schema_name, not table_catalog).
-        try:
-            for r in execute_sql(
-                f"SELECT table_name, tag_name, tag_value "
-                f"FROM system.information_schema.table_tags "
-                f"WHERE catalog_name = {cat_lit} AND schema_name = {sch_lit} "
-                f"AND table_name IN ({in_list})"
-            ) or []:
-                ent = out.get(key(r.get("table_name")))
-                if ent is not None:
+                elif name == "table_tags":
                     ent["tags"][r.get("tag_name")] = r.get("tag_value")
-        except Exception as e:
-            logger.debug("uc-current: table tag read skipped for %s.%s: %s", cat, sch, e)
-
-        # Column tags.
-        try:
-            for r in execute_sql(
-                f"SELECT table_name, column_name, tag_name, tag_value "
-                f"FROM system.information_schema.column_tags "
-                f"WHERE catalog_name = {cat_lit} AND schema_name = {sch_lit} "
-                f"AND table_name IN ({in_list})"
-            ) or []:
-                ent = out.get(key(r.get("table_name")))
-                if ent is None:
-                    continue
-                col = ent["columns"].setdefault(
-                    r.get("column_name"), {"data_type": None, "comment": None, "tags": {}, "certified": False}
-                )
-                col["tags"][r.get("tag_name")] = r.get("tag_value")
-        except Exception as e:
-            logger.debug("uc-current: column tag read skipped for %s.%s: %s", cat, sch, e)
+                else:
+                    col = ent["columns"].setdefault(
+                        r.get("column_name"), {"data_type": None, "comment": None, "tags": {}, "certified": False}
+                    )
+                    col["tags"][r.get("tag_name")] = r.get("tag_value")
 
     # Derive the certified flag from whatever tags we managed to read.
     for ent in out.values():
