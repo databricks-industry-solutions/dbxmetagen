@@ -663,22 +663,7 @@ class TestClaimTableCleanupOverride:
 
 
 class TestApplyDdlParallelValidation:
-    """Test that apply_ddl=true with concurrent task execution raises ValueError."""
-
-    def test_apply_ddl_true_with_task_id_raises(self):
-        """apply_ddl=true + task_id should raise ValueError."""
-        from dbxmetagen.main import main
-        
-        kwargs = {
-            "skip_yaml_loading": True,
-            "catalog_name": "test_catalog",
-            "table_names": "test_catalog.schema.table",
-            "apply_ddl": "true",
-            "task_id": "task_123",
-            "mode": "comment",
-        }
-        with pytest.raises(ValueError, match="apply_ddl=true is not supported with concurrent task execution"):
-            main(kwargs)
+    """apply_ddl with a task_id is allowed; multi-mode jobs only warn (see test_claim_owner.py)."""
 
     def test_apply_ddl_false_with_task_id_does_not_raise(self):
         """apply_ddl=false + task_id should NOT raise (valid parallel config)."""

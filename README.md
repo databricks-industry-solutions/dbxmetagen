@@ -55,7 +55,7 @@ from any tool: notebooks, dashboards, Genie spaces, agents, or your own applicat
 
 ### Prerequisites
 
-You always need a **Databricks workspace with Unity Catalog enabled** and a **Foundation Model endpoint** (e.g. `databricks-claude-sonnet-4-6`). Beyond that, requirements depend on how you deploy:
+You always need a **Databricks workspace with Unity Catalog enabled** and a **Foundation Model endpoint** (e.g. `databricks-claude-sonnet-5-5`). Beyond that, requirements depend on how you deploy:
 
 
 | Deploy path                                                                                                      | Also needs                                                                                                                  |
@@ -102,7 +102,7 @@ cp variable-overrides.example.json .databricks/bundle/dev/variable-overrides.jso
 
 The workspace host comes from your CLI profile, not this file.
 
-- **Where to find these values:** `catalog_name` / `schema_name` — the Unity Catalog catalog you want to document and the (new or existing) schema for the output tables; the schema is created if it doesn't exist. `warehouse_id` — **SQL Warehouses → your warehouse → Connection details** (or the last path segment of the warehouse's URL). Your **model endpoint** (the `databricks-claude-sonnet-4-6` default, or an override) must exist under **Serving** as a Foundation Model or provisioned-throughput endpoint — availability is region-dependent, so confirm it before deploying.
+- **Where to find these values:** `catalog_name` / `schema_name` — the Unity Catalog catalog you want to document and the (new or existing) schema for the output tables; the schema is created if it doesn't exist. `warehouse_id` — **SQL Warehouses → your warehouse → Connection details** (or the last path segment of the warehouse's URL). Your **model endpoint** (the `databricks-claude-sonnet-5-5` default, or an override such as `databricks-claude-sonnet-4-6`) must exist under **Serving** as a Foundation Model or provisioned-throughput endpoint — availability is region-dependent, so confirm it before deploying.
 - **Deploying from the workspace UI ([Path C](#path-c--workspace-ui-no-local-machine))?** You don't create this file by hand — the **⋮ → Configure variable overrides** editor writes the same file for you inside your Git Folder. Follow Path C instead.
 - **Prefer flags?** Pass `--var "catalog_name=...,schema_name=...,warehouse_id=..."` or `BUNDLE_VAR_*` env vars instead of the file.
 - **Reference files:** `variable-overrides.example.json` (basic, copied above) and `variable-overrides.advanced.example.json` (adds `run_as` SP, OBO scopes, app permissions, cluster policy, Lakebase) are copy-ready. `variables.yml` / `variables.advanced.yml` / `resources/app_variables.yml` **declare** every overridable variable; `example.env` is an annotated human reference (no tool reads it, so you never edit it in place).
@@ -270,7 +270,7 @@ main({
     "table_names": "my_catalog.my_schema.my_table",
     "mode": "comment",              # or "pi" or "domain"
     "schema_name": "metadata_results",
-    "model": "databricks-claude-sonnet-4-6",
+    "model": "databricks-claude-sonnet-5-5",
     "table_names_source": "parameter",
 })
 ```
@@ -609,7 +609,7 @@ Settings are in `variables.yml`. Key options:
 | -------------------------- | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `catalog_name`             | (required)                     | Unity Catalog name                                                                                                                                                                                 |
 | `schema_name`              | `metadata_results`             | Output schema                                                                                                                                                                                      |
-| `model`                    | `databricks-claude-sonnet-4-6` | LLM endpoint for generation                                                                                                                                                                        |
+| `model`                    | `databricks-claude-sonnet-5-5` | LLM endpoint for generation; `databricks-claude-sonnet-4-6` also works. Claude 5.x ignores `temperature`                                                                                                                                                                   |
 | `mode`                     | `comment`                      | Generation mode: `comment`, `pi`, or `domain`                                                                                                                                                      |
 | `apply_ddl`                | `false`                        | Apply generated metadata directly to Unity Catalog                                                                                                                                                 |
 | `allow_data`               | `true`                         | Set `false` to prevent data from being sent to LLMs                                                                                                                                                |

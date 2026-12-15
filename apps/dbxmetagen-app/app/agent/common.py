@@ -15,6 +15,8 @@ from datetime import timedelta
 from typing import Annotated, Dict, List, Optional, TypedDict
 
 from databricks_langchain import ChatDatabricks
+
+from dbxmetagen.llm_compat import chat_model
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 try:
     from langgraph.graph import StateGraph, START, END
@@ -30,7 +32,7 @@ logger = logging.getLogger(__name__)
 CATALOG = os.environ.get("CATALOG_NAME", "")
 SCHEMA = os.environ.get("SCHEMA_NAME", "")
 WAREHOUSE_ID = os.environ.get("WAREHOUSE_ID", "")
-MODEL = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-4-6")
+MODEL = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-5-5")
 
 _DML_KEYWORDS = {"INSERT", "UPDATE", "DELETE", "DROP", "CREATE", "ALTER", "TRUNCATE"}
 
@@ -50,7 +52,7 @@ _cached_llm = None
 def get_llm() -> ChatDatabricks:
     global _cached_llm
     if _cached_llm is None:
-        _cached_llm = ChatDatabricks(endpoint=MODEL, temperature=0, max_retries=6)
+        _cached_llm = chat_model(cls=ChatDatabricks, endpoint=MODEL, temperature=0, max_retries=6)
     return _cached_llm
 
 

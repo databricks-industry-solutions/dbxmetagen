@@ -380,13 +380,19 @@ def main(kwargs):
     # Initialize configuration and benchmarking
     config = MetadataConfig(**kwargs)
 
-    # Fail fast if apply_ddl=true with concurrent mode execution
-    if config.apply_ddl and config.task_id:
-        raise ValueError(
-            "apply_ddl=true is not supported with concurrent task execution. "
-            "When running multiple modes in parallel on the same tables, "
-            "set apply_ddl=false. Apply DDL separately after reviewing results."
+    # Multi-mode jobs run PI and domain generation concurrently on the same tables. Applying
+    # DDL from concurrent tasks is allowed (it always has been in practice), but warn so a
+    # concurrent-update failure is easy to explain. Jobs set concurrent_modes explicitly;
+    # this used to be keyed on task_id, which never resolved on current runtimes.
+    from dbxmetagen.config import _parse_bool
+    if config.apply_ddl and _parse_bool(getattr(config, "concurrent_modes", False)):
+        msg = (
+            "apply_ddl=true in a job that runs several modes concurrently on the same tables. "
+            "If a DDL statement fails with a concurrent-update error, rerun that mode or apply "
+            "DDL from the review step instead."
         )
+        _logger.warning(msg)
+        print(f"WARNING: {msg}")
 
     if config.incremental:
         log_table = f"{config.catalog_name}.{config.schema_name}.metadata_generation_log"

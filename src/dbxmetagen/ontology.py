@@ -315,6 +315,38 @@ def _is_no_entity(predicted: Optional[str], allowed: List[str]) -> bool:
     return p not in {a.lower() for a in allowed}
 
 
+
+def _ai_query_entity(cls, structured: bool):
+    """(entity_type, confidence) from an ai_query(failOnError => false) result.
+
+    ``structured``: result is STRUCT<entity_type, confidence> (responseFormat path).
+    Otherwise result is the model's text, expected to contain a JSON object.
+    """
+    if cls is None or getattr(cls, "result", None) is None:
+        return None, None
+    res = cls.result
+    if structured:
+        return getattr(res, "entity_type", None), getattr(res, "confidence", None)
+    import json as _json
+    import re as _re
+    text = _re.sub(r"^```(?:json)?\s*|\s*```$", "", str(res).strip())
+    idx = text.find("{")
+    if idx == -1:
+        return None, None
+    try:
+        data, _ = _json.JSONDecoder().raw_decode(text, idx)
+    except ValueError:
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    data = data.get("result", data) if isinstance(data.get("result"), dict) else data
+    et = data.get("entity_type")
+    try:
+        conf = float(data["confidence"]) if data.get("confidence") is not None else None
+    except (TypeError, ValueError):
+        conf = None
+    return (str(et) if et else None), conf
+
 def _enforce_entity_value(
     predicted: str,
     allowed: List[str],
@@ -2038,7 +2070,9 @@ class EntityDiscoverer:
 
         def llm_fn(system_prompt: str, user_prompt: str) -> str:
             from databricks_langchain import ChatDatabricks
-            llm = ChatDatabricks(
+            from dbxmetagen.llm_compat import chat_model
+            llm = chat_model(
+                cls=ChatDatabricks,
                 endpoint=self._model_endpoint, temperature=0.0,
                 max_tokens=2048, max_retries=2,
             )
@@ -2762,6 +2796,16 @@ class EntityDiscoverer:
         view_name = f"_ontology_ai_classify_cols_{uuid.uuid4().hex[:8]}"
         df.createOrReplaceTempView(view_name)
 
+        # responseFormat is translated into forced tool use, which Claude 5.x Sonnet/Opus
+        # endpoints reject; with failOnError => false that failure is silent (every row
+        # would fall back to DataTable). Those endpoints get plain text JSON instead.
+        from dbxmetagen.llm_compat import supports_forced_tools
+        structured = supports_forced_tools(self._model_endpoint)
+        response_format_clause = (
+            "responseFormat => 'STRUCT<result: STRUCT<entity_type: STRING, confidence: DOUBLE>>',"
+            if structured else ""
+        )
+
         sql = f"""
             SELECT
                 column_name,
@@ -2781,7 +2825,7 @@ class EntityDiscoverer:
                         '\\nDescription: ', comment,
                         '\\n\\nReturn JSON with entity_type and confidence (0-1).'
                     ),
-                    responseFormat => 'STRUCT<result: STRUCT<entity_type: STRING, confidence: DOUBLE>>',
+                    {response_format_clause}
                     failOnError => false
                 ) AS classification
             FROM {view_name}
@@ -2796,16 +2840,19 @@ class EntityDiscoverer:
         self.spark.catalog.dropTempView(view_name)
 
         results = []
+        errors = 0
         for rr in result_rows:
             col_name = rr.column_name
             cls = rr.classification
-            _et = cls.result.entity_type if cls and cls.result else None
+            if cls is not None and getattr(cls, "errorMessage", None):
+                errors += 1
+            _et, _conf = _ai_query_entity(cls, structured)
             if _et and _is_no_entity(_et, self._entity_names):  # explicit "None"; empty = failure
                 self._stats["column_no_entity"] += 1
                 continue
-            if cls and cls.result and cls.result.entity_type:
-                enforced, exact = _enforce_entity_value(cls.result.entity_type, self._entity_names)
-                conf = cls.result.confidence or 0.5
+            if _et:
+                enforced, exact = _enforce_entity_value(_et, self._entity_names)
+                conf = _conf or 0.5
                 if not exact:
                     conf = max(0.0, conf - self.CONFIDENCE_PENALTY_SNAP)
                 results.append((col_name, enforced, round(conf, 3)))
@@ -2813,6 +2860,14 @@ class EntityDiscoverer:
             else:
                 results.append((col_name, "DataTable", 0.2))
                 self._stats["column_fallback"] += 1
+        if errors:
+            logger.warning(
+                "ai_query column classification: %d/%d rows returned an error from %s "
+                "(first: %s); those columns fell back to DataTable.",
+                errors, len(result_rows), self._model_endpoint,
+                next((str(r.classification.errorMessage)[:200] for r in result_rows
+                      if r.classification is not None and getattr(r.classification, "errorMessage", None)), ""),
+            )
         return results
 
     def _ai_classify_columns_for_table(

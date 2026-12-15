@@ -14,6 +14,8 @@ from typing import Dict, List, Literal, Optional
 
 from databricks_langchain import ChatDatabricks
 
+from dbxmetagen.llm_compat import chat_model
+
 from agent.tracing import trace
 
 logger = logging.getLogger(__name__)
@@ -31,7 +33,8 @@ def _get_intent_llm() -> ChatDatabricks:
     if _cached_intent_llm is None:
         with _intent_llm_lock:
             if _cached_intent_llm is None:
-                _cached_intent_llm = ChatDatabricks(
+                _cached_intent_llm = chat_model(
+                    cls=ChatDatabricks,
                     endpoint=INTENT_MODEL, temperature=0, max_retries=2, request_timeout=15,
                 )
     return _cached_intent_llm

@@ -18,6 +18,7 @@ from agent.tracing import trace, tag_trace
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
 from langchain_core.tools import BaseTool
 from databricks_langchain import ChatDatabricks
+from dbxmetagen.llm_compat import chat_model
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, create_react_agent
@@ -30,7 +31,7 @@ from agent.metadata_tools import (
 
 logger = logging.getLogger(__name__)
 
-MODEL = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-4-6")
+MODEL = os.environ.get("LLM_MODEL", "databricks-claude-sonnet-5-5")
 
 QUICK_MAX_TOOL_ROUNDS = 4
 
@@ -96,7 +97,7 @@ EFFICIENCY RULES (you MUST follow these):
 # ---------------------------------------------------------------------------
 
 def _build_graph(tools: List[BaseTool]):
-    llm = ChatDatabricks(endpoint=MODEL, temperature=0, max_retries=3)
+    llm = chat_model(cls=ChatDatabricks, endpoint=MODEL, temperature=0, max_retries=3)
     tool_node = ToolNode(tools)
 
     def _count_tool_rounds(messages) -> int:
@@ -275,7 +276,7 @@ Rules:
 def create_plot_spec(content: str, history: Optional[List[Dict]] = None) -> Dict:
     """Use an LLM agent to query KB tables and return a chart spec."""
     try:
-        llm = ChatDatabricks(endpoint=MODEL, temperature=0, max_retries=3)
+        llm = chat_model(cls=ChatDatabricks, endpoint=MODEL, temperature=0, max_retries=3)
         agent = create_react_agent(llm, [execute_metadata_sql])
         context = f"Agent response to visualize:\n\n{content}"
         if history:
