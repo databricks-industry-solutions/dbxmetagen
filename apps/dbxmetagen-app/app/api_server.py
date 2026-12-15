@@ -2557,6 +2557,22 @@ _GOVERNED_TAG_HINT = (
 )
 
 
+# Column comments are batched per table into COMMENT ON TABLE t COLUMN (c IS '...', ...)
+# (Databricks SQL / DBR 16.4+). Chunked so one failing column only costs one chunk.
+_COMMENT_BATCH_SIZE = 100
+_COL_COMMENT_RE = re.compile(
+    r"^\s*COMMENT\s+ON\s+COLUMN\s+((?:`[^`]*`\.){2}`[^`]*`)\.(`[^`]*`)\s+IS\s+(.+?)\s*;?\s*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _parse_column_comment(stmt: str) -> Optional[tuple[str, str, str]]:
+    """``COMMENT ON COLUMN `c`.`s`.`t`.`col` IS <literal>`` -> (table, column, literal), or None
+    when the statement isn't in that exact form (it is then run on its own, as before)."""
+    m = _COL_COMMENT_RE.match(stmt or "")
+    return (m.group(1), m.group(2), m.group(3)) if m else None
+
+
 def _execute_stmts_batched(
     stmts: list[str], batch: bool = True, timeout: int = 60,
     on_progress: Optional[Callable[[int], None]] = None,
@@ -2564,7 +2580,10 @@ def _execute_stmts_batched(
     """Execute DDL stmts with table-level column-ALTER batching. Returns (applied, errors).
 
     When *batch* is True, column-level ALTER TABLEs for the same table are merged
-    into a single statement. Falls back to per-statement execution on batch failure.
+    into a single statement, and column comments for the same table are merged into
+    COMMENT ON TABLE ... COLUMN (...) in chunks of _COMMENT_BATCH_SIZE. Either kind falls
+    back to per-statement execution if the merged statement fails (e.g. an older runtime,
+    a view the caller doesn't own, or one bad column), so per-statement errors are kept.
     ``on_progress(n)`` is called after every n statements have been attempted
     (applied or failed), so a background apply can report live progress.
     """
@@ -2601,10 +2620,15 @@ def _execute_stmts_batched(
         return applied, errors
 
     groups: dict[str, list[str]] = {}
+    comment_groups: dict[str, list[tuple[str, str, str]]] = {}  # table -> [(stmt, column, literal)]
     table_level: list[str] = []
     for s in stmts:
         upper = s.strip().upper()
-        if upper.startswith("ALTER TABLE") and "ALTER COLUMN" in upper:
+        parsed_comment = _parse_column_comment(s) if upper.startswith("COMMENT ON COLUMN") else None
+        if parsed_comment:
+            tbl, col, lit = parsed_comment
+            comment_groups.setdefault(tbl, []).append((s, col, lit))
+        elif upper.startswith("ALTER TABLE") and "ALTER COLUMN" in upper:
             parts = s.strip().split(None, 3)
             tbl = parts[2] if len(parts) > 2 else None
             if tbl:
@@ -2616,6 +2640,29 @@ def _execute_stmts_batched(
 
     for s in table_level:
         _run_one(s)
+
+    for tbl, items in comment_groups.items():
+        cols = [c.lower() for _, c, _ in items]
+        if len(set(cols)) != len(cols):
+            # The same column twice can't go in one statement (NOT_SUPPORTED_CHANGE_SAME_COLUMN).
+            for s, _, _ in items:
+                _run_one(s)
+            continue
+        for i in range(0, len(items), _COMMENT_BATCH_SIZE):
+            chunk = items[i:i + _COMMENT_BATCH_SIZE]
+            if len(chunk) == 1:
+                _run_one(chunk[0][0])
+                continue
+            batch_sql = f"COMMENT ON TABLE {tbl} COLUMN ({', '.join(f'{c} IS {lit}' for _, c, lit in chunk)})"
+            try:
+                execute_sql(batch_sql, timeout=120)
+                applied += len(chunk)
+                _progress(len(chunk))
+            except Exception as e:
+                logger.info("batched column comments failed for %s (%d columns), applying one by one: %s",
+                            tbl, len(chunk), str(e)[:200])
+                for s, _, _ in chunk:
+                    _run_one(s)
 
     for tbl, tbl_stmts in groups.items():
         try:
