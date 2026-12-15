@@ -81,8 +81,12 @@ if [ -f "$ENV_FILE" ]; then
     echo "=== Loading legacy ${ENV_FILE} (fully supported) ==="
     set -a; source "$ENV_FILE"; set +a
     # Scalar vars that map 1:1 to a declared bundle variable -> forward as --var.
+    # Every key documented in example.env must be listed here (or in the changed-shape
+    # list below); tests/test_deploy_env_forwarding.py enforces it.
     for _v in catalog_name schema_name warehouse_id vs_endpoint_name node_type \
-              policy_id budget_policy_id enable_obo app_name app_name_suffix app_display_name model; do
+              policy_id budget_policy_id enable_obo app_name app_name_suffix app_display_name model \
+              default_view_mode enable_context_vector_index enable_uc_pages uc_pages_judge_model \
+              max_upload_mb; do
         if [ -n "${!_v:-}" ]; then
             DEPLOY_VARS+=(--var "${_v}=${!_v}")
         fi
