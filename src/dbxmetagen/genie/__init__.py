@@ -57,7 +57,7 @@ def build_genie_space(
     title: str,
     questions: Optional[List[str]] = None,
     metric_view_names: Optional[List[str]] = None,
-    model_endpoint: str = "databricks-claude-sonnet-4-6",
+    model_endpoint: str = "databricks-claude-sonnet-5-5",
     description: Optional[str] = None,
     create: bool = True,
     ws: Optional[WorkspaceClient] = None,
@@ -72,7 +72,7 @@ def build_genie_space(
         title: Display name for the Genie space.
         questions: Optional sample business questions.
         metric_view_names: Optional filter to specific metric views.
-        model_endpoint: LLM endpoint for generation (default: databricks-claude-sonnet-4-6).
+        model_endpoint: LLM endpoint for generation (default: databricks-claude-sonnet-5-5).
         description: Optional space description (auto-generated from context if omitted).
         create: If True, create the space via Genie REST API. If False, return serialized_space only.
         ws: Optional WorkspaceClient.

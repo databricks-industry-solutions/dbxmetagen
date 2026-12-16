@@ -43172,7 +43172,7 @@ ontology:
     min_entity_confidence: 0.5
     max_entities_per_table: 3
     ai_validation_enabled: true
-    classification_model: databricks-claude-sonnet-4-6
+    classification_model: databricks-claude-sonnet-5-5
   property_roles:
     primary_key:
       description: Surrogate or technical row identifier
