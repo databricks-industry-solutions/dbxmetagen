@@ -10,7 +10,7 @@
 
 dbutils.widgets.text("catalog_name", "", "Catalog Name")
 dbutils.widgets.text("schema_name", "", "Schema Name")
-dbutils.widgets.text("model", "databricks-claude-sonnet-4", "LLM Model")
+dbutils.widgets.text("model", "databricks-claude-sonnet-5-5", "LLM Model")
 dbutils.widgets.text("min_tables", "2", "Min Tables per Community")
 dbutils.widgets.text("table_names", "", "Table Names (comma-separated, empty for all)")
 dbutils.widgets.text("incremental", "true", "Incremental")

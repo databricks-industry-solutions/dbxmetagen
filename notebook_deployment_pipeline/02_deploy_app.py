@@ -100,6 +100,18 @@ JOB_ENV_MAP = {
     "SETUP_MCP_SERVERS_JOB_ID": "setup_mcp_servers_job",
 }
 
+def _configured_model(default="databricks-claude-sonnet-5-5"):
+    """The bundle's `model` variable from the repo's variables.yml (same source the jobs use)."""
+    try:
+        import yaml
+        with open(f"{repo_path}/variables.yml") as f:
+            v = (yaml.safe_load(f) or {}).get("variables", {}).get("model", {})
+        val = v.get("default") if isinstance(v, dict) else v
+        return str(val) if val else default
+    except Exception:
+        return default
+
+
 def generate_app_yaml(catalog, schema, bound_resource_names, obo="false", app_display_name=""):
     """Generate app.yaml, using valueFrom only for resources that are bound."""
     lines = [
@@ -115,7 +127,7 @@ def generate_app_yaml(catalog, schema, bound_resource_names, obo="false", app_di
         f'  - name: CATALOG_NAME\n    value: "{catalog}"',
         f'  - name: SCHEMA_NAME\n    value: "{schema}"',
         "  - name: WAREHOUSE_ID\n    valueFrom: sql_warehouse",
-        '  - name: GRAPHRAG_MODEL\n    value: "databricks-claude-sonnet-4-6"',
+        f'  - name: GRAPHRAG_MODEL\n    value: "{_configured_model()}"',
         '  - name: NODE_TYPE\n    value: "i3.2xlarge"',
     ]
     for env_name, res_name in JOB_ENV_MAP.items():
@@ -126,7 +138,7 @@ def generate_app_yaml(catalog, schema, bound_resource_names, obo="false", app_di
     lines += [
         f'  - name: VECTOR_SEARCH_ENDPOINT\n    value: "{vs_endpoint_name}"',
         '  - name: VECTOR_SEARCH_INDEX\n    value: "metadata_vs_index"',
-        '  - name: LLM_MODEL\n    value: "databricks-claude-sonnet-4-6"',
+        f'  - name: LLM_MODEL\n    value: "{_configured_model()}"',
         f'  - name: ENABLE_OBO\n    value: "{obo}"',
         f'  - name: APP_DISPLAY_NAME\n    value: "{app_display_name}"',
         '  - name: MLFLOW_TRACE_TIMEOUT_SECONDS\n    value: "120"',
