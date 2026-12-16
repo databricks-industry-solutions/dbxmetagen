@@ -161,6 +161,42 @@ class VectorIndexBuilder:
             logger.info("Incremental: no upstream changes, metadata_documents unchanged (%d rows)", count)
             return count
 
+        # Ontology sections are included only when their tables exist: an output schema
+        # that runs with ontology_bundle='none' may never create them. When they exist the
+        # SQL is unchanged, so content-change detection does not churn.
+        _has_ent = self.spark.catalog.tableExists(cfg.fq("ontology_entities"))
+        _has_rel = self.spark.catalog.tableExists(cfg.fq("ontology_relationships"))
+        _has_cp = self.spark.catalog.tableExists(cfg.fq("ontology_column_properties"))
+        _t_ent = (f"""COALESCE(
+                        CONCAT('Primary entity: ',
+                            (SELECT o.entity_type
+                             FROM {cfg.fq('ontology_entities')} o
+                             WHERE ARRAY_CONTAINS(o.source_tables, t.table_name)
+                               AND COALESCE(o.entity_role, 'primary') = 'primary'
+                             LIMIT 1)),
+                        ''
+                    )""" if _has_ent else "''")
+        _t_rel = (f"""COALESCE(
+                        CONCAT('Relationships: ',
+                            (SELECT CONCAT_WS('; ', COLLECT_SET(
+                                CONCAT(r.src_entity_type, ' -[', r.relationship_name, ']-> ', r.dst_entity_type)
+                            ))
+                             FROM {cfg.fq('ontology_relationships')} r
+                             JOIN {cfg.fq('ontology_entities')} oe ON oe.entity_type = r.src_entity_type
+                             WHERE ARRAY_CONTAINS(oe.source_tables, t.table_name))),
+                        ''
+                    )""" if _has_ent and _has_rel else "''")
+        _t_cp = (f"""COALESCE(
+                        CONCAT('Column properties: ',
+                            (SELECT CONCAT_WS(', ', COLLECT_LIST(
+                                CONCAT(cp.column_name, '=', cp.property_role,
+                                       CASE WHEN cp.linked_entity_type IS NOT NULL THEN CONCAT('->', cp.linked_entity_type) ELSE '' END)
+                            ))
+                             FROM {cfg.fq('ontology_column_properties')} cp
+                             WHERE cp.table_name = t.table_name)),
+                        ''
+                    )""" if _has_cp else "''")
+
         table_docs = f"""
             SELECT
                 CONCAT('table::', t.table_name) AS doc_id,
@@ -170,35 +206,9 @@ class VectorIndexBuilder:
                     COALESCE(t.comment, t.table_short_name), '\\n',
                     'Domain: ', COALESCE(t.domain, 'unknown'),
                     CASE WHEN t.subdomain IS NOT NULL THEN CONCAT(' / ', t.subdomain) ELSE '' END, '\\n',
-                    COALESCE(
-                        CONCAT('Primary entity: ',
-                            (SELECT o.entity_type
-                             FROM {cfg.fq('ontology_entities')} o
-                             WHERE ARRAY_CONTAINS(o.source_tables, t.table_name)
-                               AND COALESCE(o.entity_role, 'primary') = 'primary'
-                             LIMIT 1)),
-                        ''
-                    ), '\\n',
-                    COALESCE(
-                        CONCAT('Relationships: ',
-                            (SELECT CONCAT_WS('; ', COLLECT_SET(
-                                CONCAT(r.src_entity_type, ' -[', r.relationship_name, ']-> ', r.dst_entity_type)
-                            ))
-                             FROM {cfg.fq('ontology_relationships')} r
-                             JOIN {cfg.fq('ontology_entities')} oe ON oe.entity_type = r.src_entity_type
-                             WHERE ARRAY_CONTAINS(oe.source_tables, t.table_name))),
-                        ''
-                    ), '\\n',
-                    COALESCE(
-                        CONCAT('Column properties: ',
-                            (SELECT CONCAT_WS(', ', COLLECT_LIST(
-                                CONCAT(cp.column_name, '=', cp.property_role,
-                                       CASE WHEN cp.linked_entity_type IS NOT NULL THEN CONCAT('->', cp.linked_entity_type) ELSE '' END)
-                            ))
-                             FROM {cfg.fq('ontology_column_properties')} cp
-                             WHERE cp.table_name = t.table_name)),
-                        ''
-                    ), '\\n',
+                    {_t_ent}, '\\n',
+                    {_t_rel}, '\\n',
+                    {_t_cp}, '\\n',
                     'Columns (',
                     CAST((SELECT COUNT(*) FROM {cfg.fq('column_knowledge_base')} c2 WHERE c2.table_name = t.table_name) AS STRING),
                     '): ',
@@ -282,6 +292,26 @@ class VectorIndexBuilder:
             WHERE c.comment IS NOT NULL AND LENGTH(c.comment) > 5
         """
 
+        _e_rel = (f"""COALESCE(
+                        CONCAT('Named relationships: ',
+                            (SELECT CONCAT_WS('; ', COLLECT_SET(
+                                CONCAT(r.src_entity_type, ' -[', r.relationship_name, ']-> ', r.dst_entity_type)
+                            ))
+                             FROM {cfg.fq('ontology_relationships')} r
+                             WHERE r.src_entity_type = o.entity_type OR r.dst_entity_type = o.entity_type)),
+                        ''
+                    )""" if _has_rel else "''")
+        _e_cp = (f"""COALESCE(
+                        CONCAT('Column properties: ',
+                            (SELECT CONCAT_WS(', ', COLLECT_LIST(
+                                CONCAT(cp.column_name, '=', cp.property_role,
+                                       CASE WHEN cp.linked_entity_type IS NOT NULL THEN CONCAT('->', cp.linked_entity_type) ELSE '' END)
+                            ))
+                             FROM {cfg.fq('ontology_column_properties')} cp
+                             WHERE cp.owning_entity_id = o.entity_id)),
+                        ''
+                    )""" if _has_cp else "''")
+
         entity_docs = f"""
             SELECT
                 CONCAT('entity::', o.entity_id) AS doc_id,
@@ -291,25 +321,8 @@ class VectorIndexBuilder:
                     o.entity_name, ' (', o.entity_type, ') [', COALESCE(o.entity_role, 'primary'), ']\\n',
                     COALESCE(o.description, ''), '\\n',
                     'Source tables: ', COALESCE(CONCAT_WS(', ', o.source_tables), ''), '\\n',
-                    COALESCE(
-                        CONCAT('Named relationships: ',
-                            (SELECT CONCAT_WS('; ', COLLECT_SET(
-                                CONCAT(r.src_entity_type, ' -[', r.relationship_name, ']-> ', r.dst_entity_type)
-                            ))
-                             FROM {cfg.fq('ontology_relationships')} r
-                             WHERE r.src_entity_type = o.entity_type OR r.dst_entity_type = o.entity_type)),
-                        ''
-                    ), '\\n',
-                    COALESCE(
-                        CONCAT('Column properties: ',
-                            (SELECT CONCAT_WS(', ', COLLECT_LIST(
-                                CONCAT(cp.column_name, '=', cp.property_role,
-                                       CASE WHEN cp.linked_entity_type IS NOT NULL THEN CONCAT('->', cp.linked_entity_type) ELSE '' END)
-                            ))
-                             FROM {cfg.fq('ontology_column_properties')} cp
-                             WHERE cp.owning_entity_id = o.entity_id)),
-                        ''
-                    ), '\\n',
+                    {_e_rel}, '\\n',
+                    {_e_cp}, '\\n',
                     'Confidence: ', CAST(o.confidence AS STRING)
                 ) AS content,
                 CAST(NULL AS STRING) AS catalog_name,

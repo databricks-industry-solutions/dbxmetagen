@@ -76,7 +76,9 @@ PAGES_UNAVAILABLE_HINT = (
     "UC Pages / Domains are not reachable from this workspace with the current identity. Pages "
     "require Unity Catalog semantics (Pages + Domains) to be enabled, at least one Domain to exist, "
     "and the caller to hold Page/Domain permissions (listing needs MANAGE DISCOVER or MANAGE "
-    "DOMAIN). Under OBO the user's token also needs the 'knowledge' API scope."
+    "DOMAIN). With OBO on, the app calls these APIs with the signed-in user's token, and Databricks "
+    "Apps cannot currently request the Pages or Domains API scopes for it, so the tool is unavailable "
+    "under OBO. With OBO off, the calls run as the app service principal."
 )
 
 # ---------------------------------------------------------------------------
@@ -154,8 +156,12 @@ def _tokens(text: Any) -> set:
     return {t for t in toks if len(t) > 1 and t not in _STOP}
 
 
+_SDK_CONFIG_TAIL = re.compile(r"\.?\s*Config: host=.*", re.DOTALL)
+
+
 def _clip(text: Any, n: int) -> str:
-    s = str(text or "").strip()
+    # SDK auth errors append "Config: host=..., client_id=..., Env: ..." -- never surface that to the UI.
+    s = _SDK_CONFIG_TAIL.sub("", str(text or "")).strip()
     return s if len(s) <= n else s[: max(n - 1, 0)].rstrip() + "…"
 
 

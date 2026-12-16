@@ -516,6 +516,9 @@ class TestSeedCustomerContextGating(unittest.TestCase):
         cfg.customer_context_yaml_dir = attrs.get("customer_context_yaml_dir", "")
         cfg.catalog_name = "cat"
         cfg.schema_name = "sch"
+        # Blank context location = fall back to the output schema (real config default).
+        cfg.context_catalog_name = attrs.get("context_catalog_name")
+        cfg.context_schema_name = attrs.get("context_schema_name")
         return cfg
 
     def test_noop_when_flag_off(self):
@@ -550,6 +553,17 @@ class TestSeedCustomerContextGating(unittest.TestCase):
             self.assertEqual(args[1], "cat")
             self.assertEqual(args[2], "sch")
             self.assertEqual(args[3], "/tmp/ctx")
+
+    def test_seeds_into_context_schema_when_set(self):
+        seed = self._import()
+        with patch(
+            "dbxmetagen.customer_context.seed_customer_context_table",
+            return_value=1,
+        ) as m:
+            seed(self._config(use_customer_context=True, customer_context_yaml_dir="/tmp/ctx",
+                              context_catalog_name="home_cat", context_schema_name="home_sch"))
+            args = m.call_args[0]
+            self.assertEqual((args[1], args[2]), ("home_cat", "home_sch"))
 
     def test_seed_failure_is_non_fatal(self):
         """A seeder exception must NOT propagate -- optional enrichment cannot

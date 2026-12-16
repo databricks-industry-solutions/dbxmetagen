@@ -181,14 +181,15 @@ FORMAT as a structured report with these sections:
     return graph.compile()
 
 
-_compiled = None
+_compiled: dict = {}  # per output (catalog, schema): the prompt names the schema
 
 
 def _get_graph():
-    global _compiled
-    if _compiled is None:
-        _compiled = _build_impact_graph()
-    return _compiled
+    from exec_context import current_output as _co
+    out = _co()
+    if out not in _compiled:
+        _compiled[out] = _build_impact_graph()
+    return _compiled[out]
 
 
 @trace(name="impact_analysis", span_type="CHAIN")

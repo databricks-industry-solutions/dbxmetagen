@@ -17,6 +17,15 @@ import time
 from typing import Optional
 
 from langchain_core.tools import tool
+from exec_context import ContextThreadPoolExecutor
+from exec_context import current_output as _current_output
+
+def out_catalog() -> str:
+    return _current_output()[0]
+
+def out_schema() -> str:
+    return _current_output()[1]
+
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +37,7 @@ _TRANSIENT_ERRORS = ("TEMPORARILY_UNAVAILABLE", "RESOURCE_EXHAUSTED", "DEADLINE_
 
 
 def _fq(table: str) -> str:
-    return f"{CATALOG}.{SCHEMA}.{table}"
+    return f"{out_catalog()}.{out_schema()}.{table}"
 
 
 def _run_sql(query: str) -> dict:
@@ -77,8 +86,8 @@ def _parse_definition(json_str: str) -> dict:
 
 def _get_deployed_fqn(row: dict) -> str:
     """Build fully qualified metric view name from a definitions row."""
-    cat = row.get("deployed_catalog") or CATALOG
-    sch = row.get("deployed_schema") or SCHEMA
+    cat = row.get("deployed_catalog") or out_catalog()
+    sch = row.get("deployed_schema") or out_schema()
     return f"{cat}.{sch}.{row.get('metric_view_name', '')}"
 
 
@@ -173,7 +182,7 @@ def search_metric_views(question: str) -> str:
     """
     try:
         from agent.metadata_tools import _get_vs_index
-        index_name = f"{CATALOG}.{SCHEMA}.{VS_INDEX_SUFFIX}"
+        index_name = f"{out_catalog()}.{out_schema()}.{VS_INDEX_SUFFIX}"
         index = _get_vs_index(index_name)
     except Exception as e:
         return json.dumps({"error": f"Vector search unavailable: {e}"})
@@ -186,7 +195,7 @@ def search_metric_views(question: str) -> str:
             num_results=10,
             query_type="HYBRID",
         )
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        with ContextThreadPoolExecutor(max_workers=1) as pool:
             results = pool.submit(index.similarity_search, **kwargs).result(timeout=30)
         cols = results.get("manifest", {}).get("columns", [])
         col_names = [c.get("name", f"col{i}") for i, c in enumerate(cols)]
@@ -515,7 +524,7 @@ def search_metric_views_direct(question: str) -> list[dict]:
     """Run vector search + definition enrichment, return list of candidate dicts."""
     try:
         from agent.metadata_tools import _get_vs_index
-        index_name = f"{CATALOG}.{SCHEMA}.{VS_INDEX_SUFFIX}"
+        index_name = f"{out_catalog()}.{out_schema()}.{VS_INDEX_SUFFIX}"
         index = _get_vs_index(index_name)
     except Exception as e:
         logger.warning("Vector search unavailable: %s", e)
@@ -529,7 +538,7 @@ def search_metric_views_direct(question: str) -> list[dict]:
             num_results=10,
             query_type="HYBRID",
         )
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        with ContextThreadPoolExecutor(max_workers=1) as pool:
             results = pool.submit(index.similarity_search, **kwargs).result(timeout=30)
         cols = results.get("manifest", {}).get("columns", [])
         col_names = [c.get("name", f"col{i}") for i, c in enumerate(cols)]

@@ -1,3 +1,4 @@
+import { apiFetch } from '../deployment'
 import { useState, useEffect } from 'react'
 
 function domainRangeStr(domain, range) {
@@ -29,7 +30,7 @@ export default function EdgeCatalogViewer({ catalog, schema, bundleKey = 'genera
     if (catalog) params.set('catalog', catalog)
     if (schema) params.set('schema', schema)
     setFetchError(null)
-    fetch(`/api/ontology/edge-catalog?${params}`)
+    apiFetch(`/api/ontology/edge-catalog?${params}`)
       .then(r => { if (!r.ok) throw new Error(`Failed to load (${r.status})`); return r.json() })
       .then(data => { setEdges(data.edges || []); setLoading(false) })
       .catch(e => { setFetchError(e.message); setLoading(false) })

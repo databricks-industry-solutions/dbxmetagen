@@ -1,7 +1,8 @@
+import { apiFetch } from '../deployment'
 import { useState, useEffect, useMemo } from 'react'
 
 async function safeArrayFetch(url) {
-  const res = await fetch(url)
+  const res = await apiFetch(url)
   if (!res.ok) {
     const body = await res.text().catch(() => '')
     let msg = `Error ${res.status}`

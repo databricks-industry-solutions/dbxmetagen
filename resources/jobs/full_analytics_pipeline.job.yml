@@ -38,6 +38,10 @@ resources:
           default: "table"
         - name: ontology_bundle
           default: ${var.ontology_bundle}
+        - name: context_catalog_name
+          default: ""
+        - name: context_schema_name
+          default: ""
         - name: domain_config_path
           default: ""
         - name: incremental
@@ -204,6 +208,8 @@ resources:
               schema_name: "{{job.parameters.schema_name}}"
               ontology_bundle: "{{job.parameters.ontology_bundle}}"
               endpoint_name: "{{job.parameters.endpoint_name}}"
+              context_catalog_name: "{{job.parameters.context_catalog_name}}"
+              context_schema_name: "{{job.parameters.context_schema_name}}"
           libraries:
             - whl: ../../dist/*.whl
 
@@ -230,6 +236,8 @@ resources:
               endpoint_name: "{{job.parameters.endpoint_name}}"
               federation_mode: "{{job.parameters.federation_mode}}"
               sweep_stale_entities: "{{job.parameters.sweep_stale_entities}}"
+              context_catalog_name: "{{job.parameters.context_catalog_name}}"
+              context_schema_name: "{{job.parameters.context_schema_name}}"
           libraries:
             - whl: ../../dist/*.whl
 
@@ -305,6 +313,7 @@ resources:
               catalog_name: "{{job.parameters.catalog_name}}"
               schema_name: "{{job.parameters.schema_name}}"
               table_names: "{{job.parameters.table_names}}"
+              ontology_bundle: "{{job.parameters.ontology_bundle}}"
           libraries:
             - whl: ../../dist/*.whl
 
@@ -335,6 +344,7 @@ resources:
               table_names: "{{job.parameters.table_names}}"
               federation_mode: "{{job.parameters.federation_mode}}"
               skip_ai_for_declared_fk: "{{job.parameters.skip_ai_for_declared_fk}}"
+              ontology_bundle: "{{job.parameters.ontology_bundle}}"
           libraries:
             - whl: ../../dist/*.whl
 
@@ -360,6 +370,8 @@ resources:
               sweep_stale_edges: "{{job.parameters.sweep_stale_edges}}"
               sweep_stale_entities: "{{job.parameters.sweep_stale_entities}}"
               incremental: "{{job.parameters.incremental}}"
+              context_catalog_name: "{{job.parameters.context_catalog_name}}"
+              context_schema_name: "{{job.parameters.context_schema_name}}"
           libraries:
             - whl: ../../dist/*.whl
 

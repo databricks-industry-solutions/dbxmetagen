@@ -1,3 +1,4 @@
+import { apiFetch } from '../deployment'
 import React, { useState, useEffect, useRef } from 'react'
 import { ErrorBanner } from '../App'
 import ChatInputBar from './ChatInputBar'
@@ -120,7 +121,7 @@ export default function GovernanceExplorer({ embedded }) {
   function loadPanel(endpoint, key, setter, extract) {
     setPanelError(p => ({ ...p, [key]: null }))
     setLoading(l => ({ ...l, [key]: true }))
-    fetch(endpoint).then(r => r.json())
+    apiFetch(endpoint).then(r => r.json())
       .then(d => { setter(extract(d)); setLoading(l => ({ ...l, [key]: false })) })
       .catch(e => { setPanelError(p => ({ ...p, [key]: e.message })); setLoading(l => ({ ...l, [key]: false })) })
   }
@@ -140,7 +141,7 @@ export default function GovernanceExplorer({ embedded }) {
     setMessages(prev => [...prev, { role: 'user', content: q }])
     setChatLoading(true)
     try {
-      const res = await fetch('/api/governance/chat', {
+      const res = await apiFetch('/api/governance/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question: q, history: messages }),

@@ -97,13 +97,19 @@ def load_domain_config(
 
     Resolution order:
     1. ``bundle_path`` – extract the ``domains:`` section from the bundle YAML.
+       A disabled bundle (``none``/``off``) is never loaded as a file.
     2. ``config_path`` – load a standalone domain config YAML.
-    3. Hardcoded fallback paths (``domain_config_healthcare.yaml`` etc.).
+    3. Hardcoded fallback: the general taxonomy (``domain_config_general.yaml``).
     4. Last-resort single "unknown" domain.
 
     Every return path logs where the domains came from so operators can
     verify correct configuration.
     """
+    from dbxmetagen.ontology_resolve import is_ontology_disabled
+
+    if bundle_path and is_ontology_disabled(bundle_path):
+        logger.info("Ontology disabled ('%s'): using the general domain taxonomy", bundle_path)
+        bundle_path = None
     if bundle_path:
         resolved = _resolve_path(bundle_path)
         if not resolved and not os.path.sep in bundle_path and not bundle_path.endswith(".yaml"):
@@ -149,9 +155,10 @@ def load_domain_config(
                 logger.warning("Could not load domain config from %s: %s", resolved, e)
 
     for path in [
-        "configurations/domain_config_healthcare.yaml",
-        "../configurations/domain_config_healthcare.yaml",
-        "../../configurations/domain_config_healthcare.yaml",
+        "configurations/domain_config_general.yaml",
+        "../configurations/domain_config_general.yaml",
+        "../../configurations/domain_config_general.yaml",
+        os.path.join(os.path.dirname(__file__), "..", "..", "configurations", "domain_config_general.yaml"),
         "configurations/domain_config.yaml",
         "../configurations/domain_config.yaml",
         "../../configurations/domain_config.yaml",

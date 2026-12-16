@@ -47,6 +47,10 @@ resources:
           default: "table"
         - name: ontology_bundle
           default: "healthcare"
+        - name: context_catalog_name
+          default: ""
+        - name: context_schema_name
+          default: ""
         - name: domain_config_path
           default: ""
         - name: incremental
@@ -143,6 +147,8 @@ resources:
               table_names: "{{job.parameters.table_names}}"
               endpoint_name: "{{job.parameters.endpoint_name}}"
               federation_mode: "{{job.parameters.federation_mode}}"
+              context_catalog_name: "{{job.parameters.context_catalog_name}}"
+              context_schema_name: "{{job.parameters.context_schema_name}}"
 
         # ------------------------------------------------------------------
         # Stage 2: Generate comments/PI/domain (enriched by profiling + constraints)
@@ -375,6 +381,7 @@ resources:
               catalog_name: "{{job.parameters.catalog_name}}"
               schema_name: "{{job.parameters.schema_name}}"
               table_names: "{{job.parameters.table_names}}"
+              ontology_bundle: "{{job.parameters.ontology_bundle}}"
 
         # ------------------------------------------------------------------
         # Stage 6: FK prediction + final analysis
@@ -401,6 +408,7 @@ resources:
               cross_schema_penalty: "-0.10"
               table_names: "{{job.parameters.table_names}}"
               federation_mode: "{{job.parameters.federation_mode}}"
+              ontology_bundle: "{{job.parameters.ontology_bundle}}"
 
         - task_key: final_analysis
           max_retries: 1

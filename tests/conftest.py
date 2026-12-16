@@ -100,6 +100,7 @@ def install_processing_stubs():
         pr.PIPrompt = MagicMock()
         pr.CommentPrompt = MagicMock()
         pr.PromptFactory = MagicMock()
+        pr.TableContext = MagicMock()
     if "dbxmetagen.error_handling" in installed:
         er = sys.modules["dbxmetagen.error_handling"]
         er.exponential_backoff = MagicMock()

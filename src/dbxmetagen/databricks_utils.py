@@ -208,6 +208,9 @@ def setup_widgets(dbutils):
     dbutils.widgets.dropdown(
         "use_customer_context", "false", ["true", "false"], "Use Customer Context"
     )
+    # Where app-managed shared inputs live (blank = the output schema).
+    dbutils.widgets.text("context_catalog_name", "", "Context Catalog (blank = output catalog)")
+    dbutils.widgets.text("context_schema_name", "", "Context Schema (blank = output schema)")
     # Blank default = fall through to the variables.yml default (true); an explicit
     # "true"/"false" (from the app / job parameter) overrides it. A text widget (not a
     # dropdown with a concrete default) is deliberate so "unset" stays distinguishable
@@ -249,6 +252,8 @@ def get_widgets(dbutils):
     comment_style = dbutils.widgets.get("comment_style")
     use_kb_comments = dbutils.widgets.get("use_kb_comments")
     use_customer_context = dbutils.widgets.get("use_customer_context")
+    context_catalog_name = dbutils.widgets.get("context_catalog_name")
+    context_schema_name = dbutils.widgets.get("context_schema_name")
     include_existing_table_comment = dbutils.widgets.get("include_existing_table_comment")
     certified_apply_policy = dbutils.widgets.get("certified_apply_policy")
     skip_certified_assets = dbutils.widgets.get("skip_certified_assets")
@@ -276,6 +281,8 @@ def get_widgets(dbutils):
         "comment_style": comment_style,
         "use_kb_comments": use_kb_comments,
         "use_customer_context": use_customer_context,
+        "context_catalog_name": context_catalog_name,
+        "context_schema_name": context_schema_name,
         "include_existing_table_comment": include_existing_table_comment,
         "certified_apply_policy": certified_apply_policy,
         "skip_certified_assets": skip_certified_assets,

@@ -1,21 +1,25 @@
+import { apiFetch, getActiveDeployment } from './deployment'
 const _cache = new Map()
 
+// Cache keys include the active Deployment: the same URL returns different data per output schema.
+const _k = (key) => `${getActiveDeployment()}|${key}`
+
 function _get(key, ttlMs) {
-  const entry = _cache.get(key)
+  const entry = _cache.get(_k(key))
   if (!entry) return null
-  if (Date.now() - entry.ts > ttlMs) { _cache.delete(key); return null }
+  if (Date.now() - entry.ts > ttlMs) { _cache.delete(_k(key)); return null }
   return entry.value
 }
 
 function _set(key, value) {
-  _cache.set(key, { value, ts: Date.now() })
+  _cache.set(_k(key), { value, ts: Date.now() })
 }
 
 export async function cachedFetch(url, options = {}, ttlMs = 30_000) {
   const cached = _get(url, ttlMs)
   if (cached) return cached
   try {
-    const res = await fetch(url, options)
+    const res = await apiFetch(url, options)
     if (!res.ok) {
       const body = await res.text().catch(() => '')
       let msg = `Error ${res.status}`
@@ -33,7 +37,7 @@ export async function cachedFetchObj(url, options = {}, ttlMs = 30_000) {
   const cached = _get(url, ttlMs)
   if (cached) return cached
   try {
-    const res = await fetch(url, options)
+    const res = await apiFetch(url, options)
     if (!res.ok) {
       const body = await res.text().catch(() => '')
       let msg = `Error ${res.status}`

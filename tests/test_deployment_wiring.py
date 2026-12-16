@@ -241,3 +241,64 @@ def test_job_failure_alerts_use_alert_email():
             if on_failure != ["${var.alert_email}"]:
                 wrong.append(f"{f.name}:{key}")
     assert not wrong, f"jobs not alerting ${{var.alert_email}}: {wrong}"
+
+
+# --- no-ontology mode: ontology_bundle reaches every task that must honor 'none' ----------
+
+_ONTOLOGY_AWARE_NOTEBOOKS = (
+    "predict_foreign_keys.py", "validate_ontology.py", "build_ontology.py",
+    "refresh_ontology_edges.py", "build_ontology_vector_index.py",
+)
+
+
+def test_ontology_bundle_forwarded_to_ontology_aware_tasks():
+    missing = []
+    for f in sorted(JOBS_DIR.glob("*.yml")):
+        doc = yaml.safe_load(f.read_text()) or {}
+        for jname, job in ((doc.get("resources") or {}).get("jobs") or {}).items():
+            job_params = {p["name"] for p in job.get("parameters") or []}
+            for t in job.get("tasks") or []:
+                nb = (t.get("notebook_task") or {}).get("notebook_path", "")
+                if not nb.endswith(_ONTOLOGY_AWARE_NOTEBOOKS):
+                    continue
+                bp = (t["notebook_task"].get("base_parameters") or {})
+                if bp.get("ontology_bundle") != "{{job.parameters.ontology_bundle}}":
+                    missing.append(f"{f.name}:{t['task_key']} (task param)")
+                elif "ontology_bundle" not in job_params:
+                    missing.append(f"{f.name}:{jname} (job param)")
+    assert not missing, f"ontology_bundle not wired: {missing}"
+
+
+def test_fk_job_exposes_ontology_signal_params():
+    doc = yaml.safe_load((JOBS_DIR / "fk_prediction.job.yml").read_text())
+    job = doc["resources"]["jobs"]["fk_prediction_job"]
+    names = {p["name"] for p in job["parameters"]}
+    assert {"ontology_bundle", "use_ontology_signals", "ontology_match_bonus_weight",
+            "ontology_relaxed_containment"} <= names
+    bp = job["tasks"][0]["notebook_task"]["base_parameters"]
+    for k in ("ontology_bundle", "use_ontology_signals", "ontology_match_bonus_weight",
+              "ontology_relaxed_containment"):
+        assert bp[k] == "{{job.parameters.%s}}" % k
+
+
+def test_context_location_params_wired():
+    """Jobs that read app-managed inputs accept context_catalog_name/context_schema_name and
+    forward them to every task that reads those inputs."""
+    readers = ("build_ontology.py", "refresh_ontology_edges.py", "build_ontology_vector_index.py")
+    missing = []
+    for f in sorted(JOBS_DIR.glob("*.yml")):
+        doc = yaml.safe_load(f.read_text()) or {}
+        for jname, job in ((doc.get("resources") or {}).get("jobs") or {}).items():
+            names = {p["name"] for p in job.get("parameters") or []}
+            for t in job.get("tasks") or []:
+                bp = (t.get("notebook_task") or {}).get("base_parameters") or {}
+                nb = (t.get("notebook_task") or {}).get("notebook_path", "")
+                needs = "use_customer_context" in bp or nb.endswith(readers)
+                if not needs:
+                    continue
+                for k in ("context_catalog_name", "context_schema_name"):
+                    if bp.get(k) != "{{job.parameters.%s}}" % k:
+                        missing.append(f"{f.name}:{t['task_key']}:{k}")
+                    elif k not in names:
+                        missing.append(f"{f.name}:{jname} job param {k}")
+    assert not missing, missing

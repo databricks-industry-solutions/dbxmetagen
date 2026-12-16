@@ -373,3 +373,28 @@ class TestRealConfigs:
         assert "clinical" in b["domains"]
         assert "patient_care" in s["domains"]["clinical"]["subdomains"]
         assert "patient_care" in b["domains"]["clinical"]["subdomains"]
+
+
+# ── ontology disabled / default bundle -> general taxonomy ───────────────
+
+_GENERAL_KEYS = set(
+    yaml.safe_load(
+        open(os.path.join(os.path.dirname(__file__), "..", "configurations", "domain_config_general.yaml"))
+    )["domains"]
+)
+
+
+class TestNoOntologyDomains:
+    @pytest.mark.parametrize("bundle", ["none", "off", "NONE"])
+    def test_disabled_bundle_loads_general(self, bundle):
+        cfg = load_domain_config(config_path=None, bundle_path=bundle)
+        assert set(cfg["domains"]) == _GENERAL_KEYS
+
+    def test_empty_bundle_no_path_loads_general_not_healthcare(self):
+        cfg = load_domain_config(config_path=None, bundle_path="")
+        assert set(cfg["domains"]) == _GENERAL_KEYS
+        assert "clinical" not in cfg["domains"]
+
+    def test_disabled_bundle_still_honors_explicit_config(self, standalone_config_path):
+        cfg = load_domain_config(config_path=standalone_config_path, bundle_path="none")
+        assert set(cfg["domains"]) == set(STANDALONE_YAML["domains"])

@@ -84,7 +84,7 @@ def _get_vs_index(index_name: str, _retry: bool = True):
     if _vsc is None:
         _vsc = _build_vs_client()
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        with ContextThreadPoolExecutor(max_workers=1) as pool:
             idx = pool.submit(_vsc.get_index, endpoint_name=VS_ENDPOINT, index_name=index_name).result(timeout=15)
     except concurrent.futures.TimeoutError:
         raise RuntimeError(f"get_index timed out for {index_name} on {VS_ENDPOINT}")
@@ -124,7 +124,7 @@ def _check_table_allowlist(query: str) -> Optional[str]:
 
 def _auto_qualify(query: str, allowed: set) -> str:
     """Replace bare allowed table names with fully-qualified catalog.schema.table."""
-    prefix = f"{CATALOG}.{SCHEMA}."
+    prefix = f"{out_catalog()}.{out_schema()}."
     result = query
     for t in allowed:
         result = re.sub(rf'\b(?<!\.)({t})\b', f'{prefix}{t}', result)
@@ -146,7 +146,7 @@ def search_metadata(query: str, doc_type_filter: Optional[str] = None, num_resul
     """
     t0 = _log_tool("search_metadata")
     num_results = min(max(num_results, 1), 20)
-    vs_index = f"{CATALOG}.{SCHEMA}.{VS_INDEX_SUFFIX}"
+    vs_index = f"{out_catalog()}.{out_schema()}.{VS_INDEX_SUFFIX}"
     try:
         index = _get_vs_index(vs_index)
         kwargs = dict(
@@ -158,7 +158,7 @@ def search_metadata(query: str, doc_type_filter: Optional[str] = None, num_resul
             kwargs["filters"] = {"doc_type": doc_type_filter}
         kwargs["query_type"] = "HYBRID"
         # Run VS call with a timeout to prevent indefinite hangs
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        with ContextThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(index.similarity_search, **kwargs)
             results = future.result(timeout=30)
         matches = []
@@ -183,7 +183,7 @@ def search_metadata(query: str, doc_type_filter: Optional[str] = None, num_resul
             _vs_indexes.pop(vs_index, None)
             try:
                 index = _get_vs_index(vs_index)
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool2:
+                with ContextThreadPoolExecutor(max_workers=1) as pool2:
                     results = pool2.submit(index.similarity_search, **kwargs).result(timeout=30)
                 matches = []
                 cols = results.get("manifest", {}).get("columns", [])
@@ -256,36 +256,44 @@ def get_table_summary(table_name: str) -> str:
     """
     t0 = _log_tool("get_table_summary")
     short = table_name.split(".")[-1]
-    fq = f"{CATALOG}.{SCHEMA}."
-    query = f"""
-        WITH tbl AS (
+    fq = f"{out_catalog()}.{out_schema()}."
+    ctes = [
+        f"""tbl AS (
             SELECT table_name, comment, domain, subdomain, has_pii, has_phi, row_count
             FROM {fq}table_knowledge_base WHERE table_name LIKE '%{short}%' LIMIT 1
-        ),
-        cols AS (
+        )""",
+        f"""cols AS (
             SELECT column_name, data_type, comment, classification
             FROM {fq}column_knowledge_base WHERE table_name LIKE '%{short}%' LIMIT 30
-        ),
-        fks AS (
+        )""",
+        f"""fks AS (
             SELECT src_table, src_column, dst_table, dst_column, ROUND(final_confidence, 2) AS confidence
             FROM {fq}fk_predictions
             WHERE (src_table LIKE '%{short}%' OR dst_table LIKE '%{short}%') AND final_confidence >= 0.5
-        ),
-        ents AS (
+        )""",
+    ]
+    selects = [
+        "SELECT 'table' AS _section, TO_JSON(STRUCT(*)) AS _data FROM tbl",
+        "SELECT 'column', TO_JSON(STRUCT(*)) FROM cols",
+        "SELECT 'fk', TO_JSON(STRUCT(*)) FROM fks",
+    ]
+    ent_cte = f"""ents AS (
             SELECT entity_type, entity_name, confidence, entity_uri, source_ontology
             FROM {fq}ontology_entities
             WHERE EXISTS(source_tables, t -> t LIKE '%{short}%')
-        )
-        SELECT 'table' AS _section, TO_JSON(STRUCT(*)) AS _data FROM tbl
-        UNION ALL
-        SELECT 'column', TO_JSON(STRUCT(*)) FROM cols
-        UNION ALL
-        SELECT 'fk', TO_JSON(STRUCT(*)) FROM fks
-        UNION ALL
-        SELECT 'ontology', TO_JSON(STRUCT(*)) FROM ents
-    """
+        )"""
+    ent_select = "SELECT 'ontology', TO_JSON(STRUCT(*)) FROM ents"
+
+    def _build(with_ontology: bool) -> str:
+        c = ctes + ([ent_cte] if with_ontology else [])
+        q = selects + ([ent_select] if with_ontology else [])
+        return "WITH " + ",\n        ".join(c) + "\n        " + "\n        UNION ALL\n        ".join(q)
+
     try:
-        result = _execute_query(query)
+        result = _execute_query(_build(True))
+        if not result.get("success", True) and "ontology_entities" in str(result.get("error", "")):
+            # No ontology in this output schema (ontology_bundle='none'): keep the other sections.
+            result = _execute_query(_build(False))
         sections: dict = {"table": [], "columns": [], "foreign_keys": [], "ontology_entities": []}
         for row in result.get("rows", []):
             sec = row.get("_section", "")
@@ -317,7 +325,7 @@ def get_data_quality(table_name_or_domain: str) -> str:
         table_name_or_domain: A table name pattern or domain name.
     """
     t0 = _log_tool("get_data_quality")
-    fq_prefix = f"{CATALOG}.{SCHEMA}."
+    fq_prefix = f"{out_catalog()}.{out_schema()}."
     try:
         result = _execute_query(f"""
             SELECT table_name, column_name, distinct_count, null_count, min_value, max_value
@@ -567,6 +575,15 @@ def execute_graph_sql(query: str) -> str:
 
 # Re-export existing graph tools
 from agent.tools import query_graph_nodes, get_node_details, find_similar_nodes, traverse_graph  # noqa: E402, F401
+from exec_context import ContextThreadPoolExecutor
+from exec_context import current_output as _current_output
+
+def out_catalog() -> str:
+    return _current_output()[0]
+
+def out_schema() -> str:
+    return _current_output()[1]
+
 
 ALL_METADATA_TOOLS = [
     search_metadata, execute_metadata_sql, execute_graph_sql, get_table_summary,

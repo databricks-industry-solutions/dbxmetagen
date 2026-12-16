@@ -11,12 +11,10 @@ def _predictor(**cfg):
     return FKPredictor(MagicMock(), FKPredictionConfig(catalog_name="c", schema_name="s", **cfg))
 
 
-def test_column_property_skip_ai_requires_a_key_side():
+def test_column_property_pairs_never_skip_the_judge():
     src = inspect.getsource(FKPredictor._with_skip_ai_flags)
-    assert "SR_COL_PROP" in src
-    assert "skip_ai_min_parent_uniqueness" in src
-    assert '"_card_ratio_a"' in src and '"_card_ratio_b"' in src
-    assert FKPredictionConfig(catalog_name="c", schema_name="s").skip_ai_min_parent_uniqueness == 0.95
+    assert "SR_COL_PROP" not in src
+    assert "SR_DECLARED" in src and "SR_QUERY" in src
 
 
 def test_skip_flags_run_after_cardinality():
@@ -43,26 +41,7 @@ def test_federation_sample_keeps_plain_limit():
     assert sql.endswith("LIMIT 15") and "TABLESAMPLE" not in sql and "ORDER BY" not in sql
 
 
-def _skip_flags_with_fake_f(federation_mode):
-    from unittest.mock import patch
-    fake_f = MagicMock()
-    fake_f.col.return_value.__ge__.return_value = MagicMock()
-    fake_f.col.return_value.__gt__.return_value = MagicMock()
-    fake_f.greatest.return_value.__ge__.return_value = MagicMock()
-    with patch("dbxmetagen.fk_prediction.F", fake_f):
-        _predictor(federation_mode=federation_mode)._with_skip_ai_flags(MagicMock())
-    return fake_f
-
-
-def test_key_side_check_applies_on_delta():
-    f = _skip_flags_with_fake_f(federation_mode=False)
-    f.greatest.assert_called_once()
-    f.lit.assert_any_call(0.95)
-
-
-def test_key_side_check_skipped_in_federation_mode():
-    # Federated profiling has no distinct counts, so uniqueness is not evidence there:
-    # column-property pairs keep skipping the AI as before.
-    f = _skip_flags_with_fake_f(federation_mode=True)
-    f.greatest.assert_not_called()
-    f.lit.assert_any_call(True)
+def test_relaxed_containment_off_by_default_and_gated():
+    assert FKPredictionConfig(catalog_name="c", schema_name="s").ontology_relaxed_containment is False
+    src = inspect.getsource(FKPredictor.get_value_overlap_candidates)
+    assert "self._ontology_typed_column_pairs() if self.config.ontology_relaxed_containment else set()" in src

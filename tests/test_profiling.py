@@ -917,3 +917,32 @@ class TestRunProfiling:
 
         result = run_profiling(MagicMock(), "cat", "sch")
         assert result == expected
+
+
+class TestVoidColumnsNotScanned:
+    """VOID (all-NULL) columns are selected as a NULL literal, never scanned."""
+
+    def _query(self, column_types):
+        from unittest.mock import MagicMock, patch
+        from dbxmetagen import processing
+
+        spark = MagicMock()
+        with patch.object(processing, "get_column_types_from_describe", return_value=column_types), \
+             patch.dict(processing._column_types_cache, {}, clear=True):
+            processing.read_table_with_type_conversion(spark, "c.s.t")
+        return spark.sql.call_args[0][0]
+
+    def test_void_column_becomes_null_literal(self):
+        q = self._query({"id": "BIGINT", "total_revenue": "VOID", "amount": "DOUBLE"})
+        assert "CAST(NULL AS STRING) AS `total_revenue`" in q
+        assert "`total_revenue`" not in q.replace("AS `total_revenue`", "")
+        assert "`id`" in q and "`amount`" in q
+        assert "SELECT *" not in q
+
+    def test_null_type_spelling_also_handled(self):
+        q = self._query({"x": "NULL"})
+        assert "CAST(NULL AS STRING) AS `x`" in q
+
+    def test_tables_without_special_types_still_select_star(self):
+        q = self._query({"id": "BIGINT", "name": "STRING"})
+        assert q.startswith("SELECT * FROM")

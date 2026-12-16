@@ -282,7 +282,7 @@ echo -e "${YELLOW}5/5 Customer Context Tests (Separate Process)${NC}"
 echo -e "${YELLOW}═══════════════════════════════════════════════${NC}"
 echo ""
 
-CC_CMD="$PYTEST -o addopts= tests/test_cc_decompose.py tests/test_cc_resolve.py $PYTEST_ARGS"
+CC_CMD="$PYTEST -o addopts= tests/test_cc_decompose.py tests/test_cc_resolve.py tests/test_run_job_ontology.py tests/test_deployments_api.py $PYTEST_ARGS"
 
 if ! run_test_suite "Customer Context Tests" "$CC_CMD" "$YELLOW" CC_TESTS_PASSED; then
     echo -e "${RED}Customer context tests failed. Continuing...${NC}"

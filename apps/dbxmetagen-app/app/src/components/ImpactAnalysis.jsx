@@ -1,3 +1,4 @@
+import { apiFetch } from '../deployment'
 import React, { useState, useEffect, useRef, useCallback } from 'react'
 import { ErrorBanner } from '../App'
 import simpleMarkdown from '../utils/simpleMarkdown'
@@ -44,7 +45,7 @@ export default function ImpactAnalysis({ embedded }) {
     setInput('')
 
     try {
-      const res = await fetch('/api/impact/analyze', {
+      const res = await apiFetch('/api/impact/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question: q }),
@@ -64,7 +65,7 @@ export default function ImpactAnalysis({ embedded }) {
     setChatMessages(prev => [...prev, { role: 'user', content: q }])
     setChatLoading(true)
     try {
-      const res = await fetch('/api/impact/chat', {
+      const res = await apiFetch('/api/impact/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

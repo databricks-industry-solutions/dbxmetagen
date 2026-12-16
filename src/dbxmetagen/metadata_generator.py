@@ -6,7 +6,7 @@ from typing import Literal, Tuple, Dict, List, Any, Union, Optional
 from openai.types.chat.chat_completion import ChatCompletion
 from pydantic import BaseModel, ConfigDict, field_validator, PrivateAttr
 from dbxmetagen.config import MetadataConfig
-from dbxmetagen.error_handling import exponential_backoff
+from dbxmetagen.error_handling import backoff_for, is_retryable
 from dbxmetagen.chat_client import ChatClientFactory
 
 logger = logging.getLogger(__name__)
@@ -253,9 +253,9 @@ class CommentGenerator(MetadataGenerator):
         try:
             return self.predict_chat_response(prompt_content)
         except Exception as e:
-            if retries < max_retries:
-                logger.warning("[RETRY] Error: %s. Retrying in %ds...", e, 2 ** retries)
-                exponential_backoff(retries)
+            if retries < max_retries and is_retryable(e):
+                logger.warning("[RETRY] Error: %s. Retry %d/%d", e, retries + 1, max_retries)
+                backoff_for(e, retries)
                 return self._get_chat_completion(
                     config,
                     prompt_content,
@@ -380,9 +380,9 @@ class PIIdentifier(MetadataGenerator):
         try:
             return self.predict_chat_response(prompt_content)
         except Exception as e:
-            if retries < max_retries:
-                logger.warning("[PI RETRY] Error: %s. Retrying in %ds...", e, 2 ** retries)
-                exponential_backoff(retries)
+            if retries < max_retries and is_retryable(e):
+                logger.warning("[PI RETRY] Error: %s. Retry %d/%d", e, retries + 1, max_retries)
+                backoff_for(e, retries)
                 return self._get_chat_completion(
                     config,
                     prompt_content,

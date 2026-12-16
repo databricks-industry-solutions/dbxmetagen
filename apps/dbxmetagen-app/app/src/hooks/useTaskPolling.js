@@ -1,3 +1,4 @@
+import { apiFetch } from '../deployment'
 import { useRef, useEffect, useCallback } from 'react'
 
 /**
@@ -26,7 +27,7 @@ export default function useTaskPolling({ onDone, onError, onStage, interval = 20
     stop()
     timerRef.current = setInterval(async () => {
       try {
-        const res = await fetch(pollUrl)
+        const res = await apiFetch(pollUrl)
         if (!res.ok) return
         const task = await res.json()
         if (task.stage && onStage) onStage(task.stage)

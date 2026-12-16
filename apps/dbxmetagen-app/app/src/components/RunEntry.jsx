@@ -24,8 +24,9 @@ export function stateBadge(state, result) {
   return <span className={`badge ${color}`}>{label}</span>
 }
 
-function runAccentColor(run) {
+function runAccentColor(run, issues) {
   if (!TERMINAL_STATES.has(run.state)) return 'border-l-blue-400'
+  if (run.result === 'SUCCESS' && issues) return 'border-l-amber-400'
   if (run.result === 'SUCCESS') return 'border-l-emerald-400'
   if (run.result === 'FAILED') return 'border-l-red-400'
   return 'border-l-slate-300 dark:border-l-slate-600'
@@ -55,16 +56,65 @@ function TaskProgress({ tasks }) {
   )
 }
 
-export default function RunEntry({ run, onCancel }) {
+const MAX_ISSUE_TABLES_SHOWN = 10
+
+// "Completed with issues" for a finished run whose job succeeded but some tables failed
+// or lost columns (see /api/metadata/processing-issues/runs). `issues` is that run's
+// { failed, partial, issues } summary, or undefined when it had none.
+function issueBadgeLabel({ failed = 0, partial = 0 }) {
+  const parts = []
+  if (failed) parts.push(`${failed} failed`)
+  if (partial) parts.push(`${partial} partial`)
+  return `${parts.join(', ')} table${failed + partial === 1 ? '' : 's'}`
+}
+
+function RunIssueList({ issues }) {
+  const shown = issues.issues.slice(0, MAX_ISSUE_TABLES_SHOWN)
+  const more = issues.issues.length - shown.length
+  return (
+    <ul className="mt-2.5 space-y-1 text-xs">
+      {shown.map(i => (
+        <li key={`${i.table}|${i.mode}`} className="px-3 py-1.5 bg-dbx-oat-light dark:bg-dbx-navy-500/50 rounded-lg">
+          <div className="flex items-center gap-2">
+            <span className={`badge ${i.kind === 'failed'
+              ? 'bg-red-50 text-red-700 dark:bg-red-900/40 dark:text-red-300'
+              : 'bg-amber-50 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300'}`}>
+              {i.kind === 'failed' ? 'Failed' : 'Partial'}
+            </span>
+            <span className="font-mono text-slate-600 dark:text-slate-300 truncate" title={i.table}>{i.table}</span>
+            {i.mode && <span className="text-slate-400">{i.mode}</span>}
+          </div>
+          <p className="text-slate-500 dark:text-slate-400 mt-0.5 break-words">{i.status}</p>
+        </li>
+      ))}
+      {more > 0 && <li className="text-slate-400 px-3">…and {more} more. See table_processing_log for the full list.</li>}
+    </ul>
+  )
+}
+
+export default function RunEntry({ run, onCancel, issues }) {
   const [expanded, setExpanded] = useState(false)
+  const [showIssues, setShowIssues] = useState(false)
+  const hasIssues = TERMINAL_STATES.has(run.state) && issues?.issues?.length > 0
   const hasTasks = run.tasks && run.tasks.length > 0
   const cancellable = onCancel && !TERMINAL_STATES.has(run.state)
   return (
-    <div className={`py-3 px-4 border-l-4 ${runAccentColor(run)} border-b border-dbx-oat-dark/30 dark:border-dbx-navy-400/20 last:border-b-0`}>
+    <div className={`py-3 px-4 border-l-4 ${runAccentColor(run, hasIssues)} border-b border-dbx-oat-dark/30 dark:border-dbx-navy-400/20 last:border-b-0`}>
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2.5 min-w-0">
           <span className="text-sm font-medium truncate text-slate-800 dark:text-slate-200">{run.job_name || 'Unnamed Job'}</span>
           {stateBadge(run.state, run.result)}
+          {hasIssues && (
+            <button onClick={() => setShowIssues(prev => !prev)}
+              className={`badge ${issues.failed
+                ? 'bg-red-50 text-red-700 dark:bg-red-900/40 dark:text-red-300'
+                : 'bg-amber-50 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300'}`}
+              title={run.result === 'SUCCESS' ? 'The job succeeded, but some tables failed or are missing column metadata' : undefined}
+              aria-expanded={showIssues}
+              aria-label={`${showIssues ? 'Hide' : 'Show'} table issues for run ${run.run_id}`}>
+              {run.result === 'SUCCESS' ? 'Completed with issues' : 'Table issues'}: {issueBadgeLabel(issues)}
+            </button>
+          )}
           {!TERMINAL_STATES.has(run.state) && (
             <span className="inline-block w-2 h-2 bg-blue-500 rounded-full animate-pulse" title="Checking status..." />
           )}
@@ -95,6 +145,7 @@ export default function RunEntry({ run, onCancel }) {
           {run.state_message}
         </div>
       )}
+      {hasIssues && showIssues && <RunIssueList issues={issues} />}
       {hasTasks && !expanded && <TaskProgress tasks={run.tasks} />}
       {hasTasks && expanded && (
         <div className="mt-2.5 space-y-1 animate-slide-up">

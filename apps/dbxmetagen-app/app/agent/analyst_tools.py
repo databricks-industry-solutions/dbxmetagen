@@ -15,6 +15,14 @@ from typing import Optional
 
 from databricks.sdk.service.sql import Format, Disposition
 from langchain_core.tools import tool
+from exec_context import current_output as _current_output
+
+def out_catalog() -> str:
+    return _current_output()[0]
+
+def out_schema() -> str:
+    return _current_output()[1]
+
 
 from agent.common import (
     CATALOG, SCHEMA, WAREHOUSE_ID,
@@ -155,7 +163,7 @@ def _make_list_tables(block_kb: bool):
             catalog: The catalog name.
             schema_name: The schema name.
         """
-        if block_kb and catalog.lower() == CATALOG.lower() and schema_name.lower() == SCHEMA.lower():
+        if block_kb and catalog.lower() == out_catalog().lower() and schema_name.lower() == out_schema().lower():
             return json.dumps({
                 "error": f"{catalog}.{schema_name} contains internal metadata tables. "
                 "Only list tables in the user's data schemas."
@@ -327,7 +335,7 @@ def find_relevant_tables(
         schema_name: Optional schema name filter to narrow results.
     """
     from agent.metadata_tools import _get_vs_index
-    vs_index = f"{CATALOG}.{SCHEMA}.{VS_INDEX_SUFFIX}"
+    vs_index = f"{out_catalog()}.{out_schema()}.{VS_INDEX_SUFFIX}"
     try:
         index = _get_vs_index(vs_index)
         filters = {}

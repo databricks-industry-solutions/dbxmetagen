@@ -106,7 +106,10 @@ def seed_customer_context(config):
 
         spark = SparkSession.builder.getOrCreate()
         n = seed_customer_context_table(
-            spark, config.catalog_name, config.schema_name, yaml_dir
+            spark,
+            getattr(config, "context_catalog_name", None) or config.catalog_name,
+            getattr(config, "context_schema_name", None) or config.schema_name,
+            yaml_dir,
         )
         print(f"Seeded {n} customer context entries from {yaml_dir}")
     except Exception as e:

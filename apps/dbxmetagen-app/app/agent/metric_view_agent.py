@@ -29,6 +29,14 @@ from agent.metric_view_tools import (
     get_semantic_graph_context, get_related_views, get_view_lineage,
 )
 from agent.tracing import trace, tag_trace
+from exec_context import current_output as _current_output
+
+def out_catalog() -> str:
+    return _current_output()[0]
+
+def out_schema() -> str:
+    return _current_output()[1]
+
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +83,9 @@ class MetricViewState(TypedDict):
 # Prompts (per-node, focused)
 # ---------------------------------------------------------------------------
 
-_PLAN_PROMPT = f"""You are a data analyst that answers questions using metric views in {CATALOG}.{SCHEMA}.
+def _PLAN_PROMPT() -> str:
+    """Built per call: it names the active output schema."""
+    return f"""You are a data analyst that answers questions using metric views in {out_catalog()}.{out_schema()}.
 
 Given the user's question (and any chat history), produce a 1-2 sentence PLAN:
 - Which metric or dimension is needed?
@@ -178,7 +188,7 @@ def plan_node(state: MetricViewState) -> dict:
     """LLM produces a 1-2 sentence plan from the question."""
     llm = get_llm()
     history = [m for m in state["messages"] if not isinstance(m, SystemMessage)]
-    msgs = [SystemMessage(content=_PLAN_PROMPT)] + history
+    msgs = [SystemMessage(content=_PLAN_PROMPT())] + history
     response = llm.invoke(msgs)
     plan = (response.content or "").strip()
     logger.info("[mv_agent] plan: %s", plan[:200])
@@ -729,7 +739,8 @@ def stream_metric_view_agent(
         finally:
             done.put(True)
 
-    threading.Thread(target=_run, daemon=True).start()
+    from exec_context import bind as _bind_ctx
+    threading.Thread(target=_bind_ctx(_run), daemon=True).start()
 
     yield _sse("stage", {"stage": "planning"})
 
