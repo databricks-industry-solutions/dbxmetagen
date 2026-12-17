@@ -350,8 +350,9 @@ Follow the Factory pattern in `processing.py`:
 
 ## Version
 
-Version is tracked in 4 places -- keep all in sync:
+Version is tracked in 3 places -- keep all in sync:
 - `pyproject.toml` (`version = "X.Y.Z"`)
 - `src/dbxmetagen/__init__.py` (`__version__ = "X.Y.Z"`)
 - `apps/dbxmetagen-app/app/src/package.json`
-- `apps/dbxmetagen-app/app/src/package-lock.json`
+
+`package-lock.json` is gitignored (local-only), so it is not a version location.
