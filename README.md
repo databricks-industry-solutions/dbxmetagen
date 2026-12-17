@@ -1,6 +1,6 @@
 <img src="images/dbxmetagen_logo.png" alt="dbxmetagen logo" width="120" />
 
-# dbxmetagen: AI-Native Metadata and Semantic Layer for Databricks
+# dbxmetagen: AI-Native Metadata and Semantic Layer for Databricks  
 
 <img src="images/DBXMetagen_arch_hl.png" alt="High-level DBXMetagen Architecture" width="800" />
 

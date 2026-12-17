@@ -4,6 +4,7 @@ import { safeFetchObj, ErrorBanner, PrereqBanner } from '../App'
 import { cachedFetch, TTL } from '../apiCache'
 import { PageHeader, EmptyState, SkeletonTable } from './ui'
 import GenieUpdater from './GenieUpdater'
+import { readGeneratedQuestions } from './genieQuestions'
 
 const STAGES = {
   starting: 'Starting...',
@@ -47,6 +48,7 @@ export default function GenieBuilder({ onNavigate, pipelineStats }) {
   const [businessContext, setBusinessContext] = useState('')
   const [questions, setQuestions] = useState('')
   const [suggestingQs, setSuggestingQs] = useState(false)
+  const [suggestQsProgress, setSuggestQsProgress] = useState('')
   const [taskId, setTaskId] = useState(null)
   const [taskStatus, setTaskStatus] = useState(null)
   const [result, setResult] = useState(null)
@@ -153,7 +155,7 @@ export default function GenieBuilder({ onNavigate, pipelineStats }) {
 
   const suggestQuestions = async () => {
     if (!selectedTables.length && !selectedMVs.size) return setError('Select at least one table or metric view first')
-    setSuggestingQs(true); setError(null)
+    setSuggestingQs(true); setError(null); setSuggestQsProgress('')
     try {
       const res = await apiFetch('/api/genie/generate-questions', {
         method: 'POST',
@@ -161,11 +163,12 @@ export default function GenieBuilder({ onNavigate, pipelineStats }) {
         body: JSON.stringify({ table_identifiers: selectedTables, metric_view_names: [...selectedMVs], business_context: businessContext || undefined }),
       })
       if (!res.ok) { const b = await res.json().catch(() => ({})); setError(b.detail || `Error ${res.status}`); return }
-      const { questions: qs } = await res.json()
-      const existing = questions.trim()
-      setQuestions(existing ? existing + '\n' + qs.join('\n') : qs.join('\n'))
+      // More than 20 tables: the server streams progress events instead of returning JSON.
+      const { questions: qs, warning } = await readGeneratedQuestions(res, setSuggestQsProgress)
+      if (warning) setError(warning)
+      if (qs.length) setQuestions(prev => (prev.trim() ? prev.trim() + '\n' : '') + qs.join('\n'))
     } catch (e) { setError(e.message) }
-    finally { setSuggestingQs(false) }
+    finally { setSuggestingQs(false); setSuggestQsProgress('') }
   }
 
   const startGeneration = async ({ feedback, priorResult } = {}) => {
@@ -572,6 +575,9 @@ export default function GenieBuilder({ onNavigate, pipelineStats }) {
             {suggestingQs ? 'Generating...' : 'Suggest Questions'}
           </button>
         </div>
+        {suggestingQs && suggestQsProgress && (
+          <p className="text-xs text-slate-500 dark:text-slate-400 mb-2">{suggestQsProgress}</p>
+        )}
         <textarea
           value={questions}
           onChange={e => setQuestions(e.target.value)}
