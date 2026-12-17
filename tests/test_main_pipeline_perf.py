@@ -266,7 +266,7 @@ def _cfg(**overrides):
     kw = dict(
         skip_yaml_loading=True, catalog_name="cat", schema_name="sch",
         mode="comment", allow_manual_override=False, columns_per_call=2,
-        sample_size=5, registered_model_name="default",
+        sample_size=5,
     )
     kw.update(overrides)
     return MetadataConfig(**kw)
@@ -834,3 +834,18 @@ class TestReviewFollowups(_ProcessingStubs):
         with pytest.raises(ValidationError) as ei:
             M(n="this table does not exist, unauthorized")
         assert is_retryable(ei.value)
+
+
+class TestRegisteredModelNameRejected:
+    @pytest.mark.parametrize("value", ["default", "", None, "none", "NULL"])
+    def test_default_values_accepted(self, value):
+        from dbxmetagen.config import MetadataConfig
+
+        MetadataConfig(skip_yaml_loading=True, catalog_name="c", registered_model_name=value)
+
+    def test_other_value_fails_at_config_time_with_guidance(self):
+        from dbxmetagen.config import MetadataConfig
+
+        with pytest.raises(ValueError, match="Set 'model' to the serving endpoint"):
+            MetadataConfig(skip_yaml_loading=True, catalog_name="c",
+                           registered_model_name="catalog.schema.my_model")
