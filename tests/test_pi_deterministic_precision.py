@@ -33,6 +33,8 @@ from dbxmetagen.deterministic_pi import (  # noqa: E402
     iban_mod97_valid,
     required_support,
     swift_structure_valid,
+    vin_check_digit_valid,
+    _passes_score_floor,
 )
 
 
@@ -70,6 +72,27 @@ class TestValidators:
     ])
     def test_invalid_swift(self, word):
         assert not swift_structure_valid(word)
+
+
+class TestVinAndFloors:
+    @pytest.mark.parametrize("vin", ["1HGCM82633A004352", "1M8GDM9AXKP042788"])
+    def test_valid_vin(self, vin):
+        assert vin_check_digit_valid(vin)
+
+    @pytest.mark.parametrize("value", ["1HGCM82633A004353", "SHORT", "1HGCM82633A00435I"])
+    def test_invalid_vin(self, value):
+        assert not vin_check_digit_valid(value)
+
+    def test_ssn_floor_allows_dashed_ssn_at_half(self):
+        assert _passes_score_floor("US_SSN", 0.5, "123-45-6789", 0.6)
+
+    def test_phone_floor_needs_formatting(self):
+        assert _passes_score_floor("PHONE_NUMBER", 0.4, "(312) 555-0142", 0.6)
+        assert not _passes_score_floor("PHONE_NUMBER", 0.4, "1684212629", 0.6)
+
+    def test_unlisted_entity_uses_threshold(self):
+        assert not _passes_score_floor("AU_TFN", 0.5, "123456782", 0.6)
+        assert _passes_score_floor("AU_TFN", 0.6, "123456782", 0.6)
 
 
 class TestSupportRule:
@@ -236,6 +259,8 @@ TRAPS = {
     ],
     "order_number": ["1234567890123456", "9876543210987654", "1000200030004001"],
     "amount": ["1234.56", "99.10", "100000", "42"],
+    # Bare 10-digit IDs parse as phone numbers at 0.4; unformatted must not count.
+    "provider_ref": ["1684212629", "1774544294", "1902833410", "1511020934", "1306725848"],
 }
 
 # NER-only columns: may surface as a moderate hint, never as strong evidence.
@@ -260,6 +285,10 @@ POSITIVES = [
     ("diagnosis_code", ["E11.9", "I10", "J45.909", "K21.0"], "MEDICAL_INFORMATION"),
     ("ip", ["203.0.113.45", "198.51.100.22", "192.0.2.15"], "PII"),
     ("col7", [f"user{i}@example.com" for i in range(5)], "PII"),  # opaque column name
+    ("natl_id", ["128-09-9503", "631-70-6335", "402-11-2093", "219-44-1180"], "PII"),
+    ("u_ph", ["+1-891-808-7290x19572", "818-565-9789x426", "(312) 555-0142", "415.555.0123"], "PII"),
+    ("passport_no", ["321045889", "355509433", "412907761", "298130554"], "PII"),
+    ("vehicle_vin", ["1HGCM82633A004352", "1M8GDM9AXKP042788", "5YJSA1E26HF000337"], "PII"),
     # Sparse: one name in 20 free-text notes must still count.
     ("support_notes", [f"follow up item {i}" for i in range(19)]
      + ["Spoke with Jane Doe about the delayed shipment"], "PII"),
@@ -296,3 +325,73 @@ class TestRealEngine:
     def test_entities_never_carry_values(self, analyzer):
         ev = _evidence(analyzer, "email", ["secret.person@example.com"])
         assert "secret.person" not in json.dumps(ev)
+
+
+# ---------------------------------------------------------------------------
+# Benchmark spec + deterministic-layer regression gate
+# ---------------------------------------------------------------------------
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "data"))
+import pi_benchmark_spec as bench  # noqa: E402
+
+_VALID_TYPES = {"pii", "phi", "pci", "medical_information", "None"}
+
+
+class TestBenchmarkSpec:
+    def test_every_label_is_valid(self):
+        for row in bench.gold_rows():
+            assert row["kind"] in {"positive", "trap", "medical", "ambiguous"}, row
+            accepted = set(row["accepted"].split("|"))
+            assert accepted <= _VALID_TYPES, row
+            if row["kind"] == "positive":
+                assert accepted & {"pii", "phi", "pci"}, row
+            if row["kind"] == "trap":
+                assert accepted == {"None"}, row
+
+    def test_tables_match_gold_and_are_deterministic(self):
+        a = bench.build_tables(n_rows=20)
+        b = bench.build_tables(n_rows=20)
+        gold = {(r["table_name"], r["column_name"]) for r in bench.gold_rows()}
+        cols = {(t, c) for t, df in a.items() for c in df.columns}
+        assert cols == gold
+        for t in a:
+            assert a[t].equals(b[t])
+
+    def test_no_real_email_or_url_domains(self):
+        import re
+
+        tables = bench.build_tables(n_rows=50)
+        domain = re.compile(r"(?:@|https?://)([\w.-]+)")
+        for t, df in tables.items():
+            for c in df.columns:
+                for v in df[c].dropna().astype(str):
+                    for d in domain.findall(v):
+                        assert re.search(r"(^|\.)example\.(com|org|net)$", d), (t, c, v)
+
+
+@needs_presidio
+def test_benchmark_deterministic_regression_gate(analyzer):
+    """Presidio layer alone on the full labeled benchmark (122 columns).
+
+    Thresholds sit a few points under the measured values (recall 0.83, precision
+    0.77, trap FP rate 0.16 on 2026-12-21); a drop below them means a regression.
+    The LLM covers what Presidio cannot (dates, zip codes, bare account numbers).
+    """
+    from dbxmetagen.deterministic_pi import analyze_column_evidence
+
+    tables = bench.build_tables(n_rows=200)
+    flagged, by_kind = {}, {}
+    for t, df in tables.items():
+        for c in df.columns:
+            ev = analyze_column_evidence(analyzer, c, df[c].tolist(), 0.6, max_values=20)
+            flagged[(t, c)] = ev["classification"] != "Non-sensitive" and ev["classification"] != "MEDICAL_INFORMATION"
+    for r in bench.gold_rows():
+        by_kind.setdefault(r["kind"], []).append(flagged[(r["table_name"], r["column_name"])])
+    pos, traps, med = by_kind["positive"], by_kind["trap"], by_kind.get("medical", [])
+    tp = sum(pos)
+    recall = tp / len(pos)
+    precision = tp / (tp + sum(traps) + sum(med))
+    trap_fp = sum(traps) / len(traps)
+    assert recall >= 0.78, recall
+    assert precision >= 0.70, precision
+    assert trap_fp <= 0.20, trap_fp

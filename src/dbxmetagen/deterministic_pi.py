@@ -59,7 +59,7 @@ for _cat, _ents in {
         "UK_NINO", "IT_FISCAL_CODE", "IT_DRIVER_LICENSE", "IT_VAT_CODE", "IT_PASSPORT",
         "IT_IDENTITY_CARD", "ES_NIF", "ES_NIE", "PL_PESEL", "SG_NRIC_FIN", "SG_UEN",
         "AU_ABN", "AU_ACN", "AU_TFN", "AU_MEDICARE", "IN_PAN", "IN_AADHAAR",
-        "IN_VEHICLE_REGISTRATION", "IN_VOTER_ID", "IN_PASSPORT", "FI_PERSONAL_ID",
+        "IN_VEHICLE_REGISTRATION", "IN_VOTER_ID", "IN_PASSPORT", "FI_PERSONAL_ID", "VIN",
     ],
     "PHI": [
         "MEDICAL_LICENSE", "MEDICAL_RECORD_NUMBER", "MRN", "HEALTH_INSURANCE_NUMBER",
@@ -94,6 +94,16 @@ IGNORED_ENTITIES = frozenset({"DATE_TIME", "NRP"})
 
 # PERSON hits in cells with at least this many words had sentence context for NER.
 FREE_TEXT_MIN_WORDS = 4
+
+# Per-entity score floors, applied instead of presidio_score_threshold when lower.
+# Some built-in recognizers emit structurally specific matches at low base scores:
+#   US_SSN       a dashed ddd-dd-dddd always scores 0.5 (no context needed to be meaningful)
+#   US_PASSPORT  9 digits score 0.05; only a 'passport' context word lifts them to 0.4
+#   PHONE_NUMBER the phonenumbers parser scores 0.4; counted at 0.4 only when the match
+#                carries phone formatting (+, parentheses, dashes, dots, spaces), because
+#                bare 10-digit IDs (NPIs, order numbers) also parse as phone numbers.
+ENTITY_MIN_SCORE = {"US_SSN": 0.5, "US_PASSPORT": 0.4, "PHONE_NUMBER": 0.4}
+_PHONE_FORMATTING = re.compile(r"[()+\-. ]")
 
 MIN_SUPPORT_RATIO = 0.3
 MIN_SUPPORT_HITS = 2
@@ -148,6 +158,35 @@ def swift_structure_valid(value: str) -> bool:
     if len(v) not in (8, 11) or v != v.upper() or not v.isalnum():
         return False
     return v[:4].isalpha() and v[4:6] in _ISO_3166_ALPHA2
+
+
+_VIN_TRANSLIT = {
+    **{str(i): i for i in range(10)},
+    **dict(zip("ABCDEFGH", range(1, 9))), **dict(zip("JKLMN", range(1, 6))),
+    "P": 7, "R": 9, **dict(zip("STUVWXYZ", range(2, 10))),
+}
+_VIN_WEIGHTS = (8, 7, 6, 5, 4, 3, 2, 10, 0, 9, 8, 7, 6, 5, 4, 3, 2)
+
+
+def vin_check_digit_valid(value: str) -> bool:
+    """ISO 3779 / North American VIN check digit (position 9). About 3% of random
+    17-char IDs pass by chance, so VIN is a support-requiring pattern, not 'validated'."""
+    v = str(value).strip().upper()
+    if len(v) != 17 or any(ch not in _VIN_TRANSLIT for ch in v):
+        return False
+    total = sum(_VIN_TRANSLIT[ch] * w for ch, w in zip(v, _VIN_WEIGHTS)) % 11
+    return v[8] == ("X" if total == 10 else str(total))
+
+
+def _passes_score_floor(etype: str, score: float, matched: str, threshold: float) -> bool:
+    if score >= threshold:
+        return True
+    floor = ENTITY_MIN_SCORE.get(etype)
+    if floor is None or score < floor:
+        return False
+    if etype == "PHONE_NUMBER":
+        return bool(_PHONE_FORMATTING.search(matched.strip()))
+    return True
 
 
 def column_name_context(column_name: Optional[str]) -> List[str]:
@@ -267,6 +306,16 @@ def get_analyzer_engine(
             validator=swift_structure_valid,
             validator_pass=None,
         ))
+
+    # VIN: 17 chars without I/O/Q, check digit validated (passing match scores 1.0).
+    analyzer.registry.add_recognizer(_ValidatedPatternRecognizer(
+        supported_entity="VIN",
+        name="dbxmetagen_vin",
+        patterns=[Pattern(name="vin", regex=r"\b[A-HJ-NPR-Za-hj-npr-z0-9]{17}\b", score=0.3)],
+        context=["vin", "vehicle", "chassis"],
+        validator=vin_check_digit_valid,
+        validator_pass=True,
+    ))
 
     if add_phi:
         # Prefix-anchored identifiers: the prefix itself is the evidence.
@@ -392,8 +441,10 @@ def analyze_column_evidence(
     values = _distinct_scan_values(column_data, max_values)
     n = len(values)
     need = required_support(n)
+    # Collect at the lowest floor; _passes_score_floor applies the per-entity rule.
+    collect_threshold = min([score_threshold, *ENTITY_MIN_SCORE.values()])
     results = analyze_column(
-        analyzer, values, score_threshold=score_threshold,
+        analyzer, values, score_threshold=collect_threshold,
         context=column_name_context(column_name),
     )
     hits: Dict[str, int] = {}
@@ -407,6 +458,8 @@ def analyze_column_evidence(
             if etype not in ENTITY_CATEGORY:
                 continue
             matched = cell_str[res.start:res.end]
+            if not _passes_score_floor(etype, float(res.score), matched, score_threshold):
+                continue
             if _ignore_hit(etype, matched):
                 continue
             # CREDIT_CARD: validate the matched text with Luhn (not the score).
