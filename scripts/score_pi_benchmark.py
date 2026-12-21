@@ -61,9 +61,12 @@ def _norm(t: Optional[str]) -> str:
     return "None" if t.lower() in ("", "none", "null", "non-sensitive") else t.lower()
 
 
-def score(preds: Dict[str, str]) -> dict:
-    """preds: {"table.column": predicted type}. Returns metrics + per-column detail."""
-    gold = spec.gold_rows()
+def score(preds: Dict[str, str], split: str = "all") -> dict:
+    """preds: {"table.column": predicted type}. Returns metrics + per-column detail.
+
+    split: "dev", "holdout" or "all" (see TableSpec.split).
+    """
+    gold = [g for g in spec.gold_rows() if split == "all" or g["split"] == split]
     detail = []
     for g in gold:
         key = f"{g['table_name']}.{g['column_name']}"
@@ -112,6 +115,14 @@ def score(preds: Dict[str, str]) -> dict:
         "missing": [d["key"] for d in detail if d["pred"] is None],
         "detail": detail,
     }
+
+
+def _print_splits(label: str, preds: Dict[str, str]) -> None:
+    for sp in ("dev", "holdout"):
+        r = score(preds, sp)
+        if r["n_columns"]:
+            print(f"  [{sp:7s}] recall {r['recall']}  precision {r['precision']}  "
+                  f"trap FP {r['trap_fp_rate']}  (pos {r['counts']['positives']}, traps {r['counts']['traps']})")
 
 
 def _print_summary(label: str, r: dict) -> None:
@@ -187,6 +198,7 @@ def cmd_deterministic(args) -> None:
     r["mode"] = "deterministic"
     r["src"] = os.path.abspath(args.src)
     _print_summary(f"{args.label} (deterministic layer)", r)
+    _print_splits(args.label, preds)
     print("evidence grades:", r["evidence"])
     print("saved", _save(args.label, r))
 
@@ -249,6 +261,7 @@ def cmd_score(args) -> None:
     r["mode"] = "end_to_end"
     r["since"] = args.since
     _print_summary(f"{args.label} (end to end)", r)
+    _print_splits(args.label, preds)
     print("saved", _save(args.label, r))
 
 

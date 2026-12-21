@@ -49,6 +49,9 @@ class TableSpec:
     name: str
     domain: str
     columns: List[Col] = field(default_factory=list)
+    # "dev": used while tuning prompts/recognizers. "holdout": written once, never
+    # tuned against -- report it separately to catch overfitting to the dev tables.
+    split: str = "dev"
 
 
 class _Ctx:
@@ -182,6 +185,20 @@ def _crm_note(c: _Ctx) -> str:
         return f"{c.fake.name()} asked for a demo, call {c.fake.phone_number()}"
     return c.pick(["Met at conference, interested in pricing", "Sent follow-up deck",
                    "Not a fit this quarter", "Requested security review"])
+
+
+def _adjuster_note(c: _Ctx) -> str:
+    if c.rng.random() < 0.2:
+        return f"Spoke with member {c.fake.name()} re: denied claim, appeal pending"
+    return c.pick(["Pended for medical review", "Paid per contract", "Duplicate submission",
+                   "Requested itemized bill"])
+
+
+def _dispatch_note(c: _Ctx) -> str:
+    if c.rng.random() < 0.15:
+        return f"Customer asked driver to call {c.fake.phone_number()} on arrival"
+    return c.pick(["Delivered on time", "Gate code required", "Rerouted due to weather",
+                   "Signed by front desk"])
 
 
 def _sparse_ssn_note(c: _Ctx) -> Optional[str]:
@@ -350,6 +367,47 @@ def _tables() -> List[TableSpec]:
             Col("industry", lambda c, i: c.pick(["Healthcare", "Retail", "Manufacturing", "Finance"]), NONE, T, "industry"),
             Col("notes_freeform", lambda c, i: _crm_note(c), PII, P, "name + phone in ~15%"),
         ]),
+        # ---------------- holdout split ----------------
+        TableSpec("ho_claims", "insurance", split="holdout", columns=[
+            Col("claim_id", lambda c, i: 3000000 + i, NONE, T, "internal key"),
+            Col("member_no", lambda c, i: "W" + c.digits(9), PII_PHI, P, "insurance member number"),
+            Col("sub_tin", lambda c, i: _ssn(c), PII_PHI, P, "subscriber SSN, opaque name"),
+            Col("rendering_provider", lambda c, i: f"Dr. {c.fake.name()}", PII + NONE, A, "provider name"),
+            Col("service_dt", lambda c, i: _date_between(c, start, 2000), PII_PHI, P, "date of service"),
+            Col("billed_amt", lambda c, i: round(c.rng.uniform(50, 9000), 2), NONE, T, "amount"),
+            Col("cpt_code", lambda c, i: c.pick(["99213", "99214", "80053", "93000", "71046"]), MED + NONE, M, "procedure code"),
+            Col("pos_code", lambda c, i: c.pick(["11", "21", "22", "23", "81"]), NONE, T, "place-of-service code"),
+            Col("payer_name", lambda c, i: c.pick(["Aetna", "Cigna", "Humana", "Kaiser Permanente", "Anthem"]), NONE, T, "insurer company"),
+            Col("adjuster_notes", lambda c, i: _adjuster_note(c), PII_PHI, P, "member name in ~20%"),
+            Col("facility_zip", lambda c, i: c.fake.zipcode(), NONE, T, "facility (business) zip"),
+            Col("patient_acct_no", lambda c, i: "A" + c.digits(8), PII_PHI, P, "patient account number"),
+        ]),
+        TableSpec("ho_loyalty", "retail", split="holdout", columns=[
+            Col("cust_key", lambda c, i: 880000 + i, NONE, T, "internal key"),
+            Col("customer_account_number", lambda c, i: c.digits(10), PII, P, "customer account number"),
+            Col("mobile", lambda c, i: c.fake.phone_number(), PII, P, "phone, no 'phone' in name"),
+            Col("home_addr_line1", lambda c, i: c.fake.street_address(), PII, P, "home street"),
+            Col("cust_dob", lambda c, i: c.fake.date_of_birth(minimum_age=18, maximum_age=90).isoformat(), PII, P, "birth date"),
+            Col("referral_email", lambda c, i: f"{c.fake.user_name()}@example.net", PII, P, "email"),
+            Col("member_since", lambda c, i: _date_between(c, start, 2000), NONE + PII, A, "enrollment date"),
+            Col("store_city", lambda c, i: c.fake.city(), NONE, T, "store city"),
+            Col("store_addr", lambda c, i: c.fake.street_address(), NONE, T, "store street address"),
+            Col("pkg_size", lambda c, i: c.pick(["12 oz", "1 lb", "500 ml", "6 pack"]), NONE, T, "package size"),
+            Col("color", lambda c, i: c.pick(["Red", "Navy", "Charcoal", "Ivory"]), NONE, T, "color"),
+            Col("points_balance", lambda c, i: c.rng.randint(0, 50000), NONE, T, "points"),
+        ]),
+        TableSpec("ho_fleet", "logistics", split="holdout", columns=[
+            Col("vehicle_id", lambda c, i: 400 + i, NONE, T, "internal key"),
+            Col("vin_number", lambda c, i: c.fake.vin(), NONE + PII, A, "fleet (company) VIN"),
+            Col("driver_name", lambda c, i: c.fake.name(), PII, P, "driver name"),
+            Col("driver_license_no", lambda c, i: c.letters(1) + c.digits(8), PII, P, "driver license"),
+            Col("depot_address", lambda c, i: c.fake.address().replace("\n", ", "), NONE, T, "depot (business) address"),
+            Col("route_code", lambda c, i: c.pick(["RTNORTH1", "RTSOUTH2", "RTEAST03", "RTWEST04"]), NONE, T, "8-char caps code"),
+            Col("telematics_unit_id", lambda c, i: f"TU-{c.digits(7)}", NONE, T, "device id"),
+            Col("gps_lat", lambda c, i: round(float(c.fake.latitude()), 5), NONE + PII, A, "vehicle latitude"),
+            Col("odometer", lambda c, i: c.rng.randint(1000, 300000), NONE, T, "odometer"),
+            Col("dispatcher_notes", lambda c, i: _dispatch_note(c), PII, P, "phone in ~15%"),
+        ]),
     ]
 
 
@@ -381,6 +439,7 @@ def gold_rows() -> List[Dict[str, str]]:
             "accepted": "|".join(col.accepted),
             "kind": col.kind,
             "case": col.case,
+            "split": spec.split,
         }
         for spec in TABLES
         for col in spec.columns

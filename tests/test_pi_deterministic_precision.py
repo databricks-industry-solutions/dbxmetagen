@@ -218,6 +218,17 @@ class TestPIPromptText:
         assert "Trust Presidio" not in src
         assert "NER/context hint" in src
 
+    def test_common_false_positive_rule_keeps_person_issued_ids(self):
+        import inspect
+        from dbxmetagen.prompts import PIPrompt
+
+        src = inspect.getsource(PIPrompt.create_prompt_template)
+        assert "Internal keys" in src
+        assert "opaque customer or patient keys" not in src
+        # The carve-out that protects recall must stay next to the internal-key rule.
+        for kept in ("SSN", "medical record number", "insurance member ID", "bank account number"):
+            assert kept in src
+
 
 # ---------------------------------------------------------------------------
 # Real Presidio engine
@@ -341,6 +352,7 @@ class TestBenchmarkSpec:
     def test_every_label_is_valid(self):
         for row in bench.gold_rows():
             assert row["kind"] in {"positive", "trap", "medical", "ambiguous"}, row
+            assert row["split"] in {"dev", "holdout"}, row
             accepted = set(row["accepted"].split("|"))
             assert accepted <= _VALID_TYPES, row
             if row["kind"] == "positive":
