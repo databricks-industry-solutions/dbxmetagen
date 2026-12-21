@@ -152,6 +152,13 @@ class TestEvidenceRendering:
         assert "- amount: no detections" in out
         assert "ground truth" not in out
 
+    def test_free_text_person_is_marked(self):
+        res = {"column": "notes", "evidence": "moderate", "n_values": 20, "entities": [
+            {"type": "PERSON", "hits": 16, "kind": "context", "meets_support": True,
+             "in_free_text": True},
+        ]}
+        assert "PERSON 16/20 values (NER/context hint, in free text)" in format_column_evidence(res)
+
     @pytest.mark.parametrize("empty", ["", None, [], {}])
     def test_empty_is_blank(self, empty):
         assert format_pi_evidence(empty) == ""
@@ -332,6 +339,14 @@ class TestRealEngine:
         swift = [e for e in ev["entities"] if e["type"] == "SWIFT_CODE"]
         assert swift and swift[0]["hits"] == 2 and not swift[0]["meets_support"], ev
         assert ev["evidence"] == "weak"
+
+    def test_person_in_sentences_flags_free_text(self, analyzer):
+        ev = _evidence(analyzer, "adjuster_notes", [
+            "Pended for medical review", "Paid per contract",
+            "Spoke with member Jane Doe re: denied claim, appeal pending",
+        ])
+        person = [e for e in ev["entities"] if e["type"] == "PERSON"]
+        assert person and person[0]["in_free_text"], ev
 
     def test_entities_never_carry_values(self, analyzer):
         ev = _evidence(analyzer, "email", ["secret.person@example.com"])
