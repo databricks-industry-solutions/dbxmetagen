@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import re
 import json
+import math
 import logging
 from functools import lru_cache
 from typing import Dict, Any, List, Tuple, Optional
@@ -31,12 +33,163 @@ def luhn_checksum(card_number):
     return sum_ % 10 == 0
 
 
+# --------------------------------------------------------------------------------------
+# Column-level evidence policy
+#
+# Presidio is a per-CELL detector; dbxmetagen needs a per-COLUMN verdict. The old rule
+# ("any single cell hit flags the column") turned every noisy match into a column-level
+# PII claim, and the prompt then told the LLM to treat that claim as ground truth. The
+# policy below keeps every detection visible to the LLM (recall first) but grades it:
+#
+#   * VALIDATED entities (checksum / structure verified) count on a single hit.
+#   * Other PATTERN entities must recur: hits >= max(2, 30% of distinct scanned values).
+#   * CONTEXT-dependent entities (spaCy NER PERSON/LOCATION, URL) are reported as hints
+#     even when they recur -- they fire on product, brand, city and company names.
+#   * Exception: a PERSON found inside multi-word free text (notes, comments) counts on a
+#     single hit -- spaCy is reliable with sentence context, and a name embedded in
+#     notes is the classic PHI case that a recurrence rule would miss.
+#   * Hits below support are still reported ("weak"), never silently dropped.
+# --------------------------------------------------------------------------------------
+
+ENTITY_CATEGORY: Dict[str, str] = {}
+for _cat, _ents in {
+    "PII": [
+        "PERSON", "EMAIL_ADDRESS", "PHONE_NUMBER", "ADDRESS", "LOCATION", "IP_ADDRESS",
+        "URL", "CRYPTO", "US_SSN", "US_DRIVER_LICENSE", "US_PASSPORT", "US_ITIN", "UK_NHS",
+        "UK_NINO", "IT_FISCAL_CODE", "IT_DRIVER_LICENSE", "IT_VAT_CODE", "IT_PASSPORT",
+        "IT_IDENTITY_CARD", "ES_NIF", "ES_NIE", "PL_PESEL", "SG_NRIC_FIN", "SG_UEN",
+        "AU_ABN", "AU_ACN", "AU_TFN", "AU_MEDICARE", "IN_PAN", "IN_AADHAAR",
+        "IN_VEHICLE_REGISTRATION", "IN_VOTER_ID", "IN_PASSPORT", "FI_PERSONAL_ID",
+    ],
+    "PHI": [
+        "MEDICAL_LICENSE", "MEDICAL_RECORD_NUMBER", "MRN", "HEALTH_INSURANCE_NUMBER",
+        "PATIENT_NAME", "PATIENT_ID", "PATIENT_MRN", "PATIENT_SSN", "PATIENT_DOB",
+        "PATIENT_GENDER", "PATIENT_RACE", "PATIENT_ETHNICITY", "PATIENT_ADDRESS",
+        "PATIENT_PHONE", "PATIENT_EMAIL", "PATIENT_ZIP",
+    ],
+    "PCI": [
+        "CREDIT_CARD", "US_BANK_NUMBER", "IBAN_CODE", "CREDIT_CARD_NUMBER",
+        "CREDIT_CARD_EXPIRATION_DATE", "CREDIT_CARD_CVV", "CREDIT_CARD_HOLDER_NAME",
+        "CREDIT_CARD_ISSUER", "CREDIT_CARD_TYPE", "CREDIT_CARD_NETWORK", "SWIFT_CODE",
+        "ABA_NUMBER", "BANK_ACCOUNT_NUMBER",
+    ],
+    # Diagnosis codes are clinical vocabulary, not identifiers (prompt rule 8). They
+    # used to be emitted as MEDICAL_RECORD_NUMBER, which turned SKU-like values into PHI.
+    "MEDICAL_INFORMATION": ["ICD10_CODE"],
+}.items():
+    for _e in _ents:
+        ENTITY_CATEGORY[_e] = _cat
+
+# Entities whose match is verified beyond the regex (checksum, structure, parser):
+# a single hit is meaningful. Never suppressed by the support rule.
+VALIDATED_ENTITIES = frozenset({
+    "CREDIT_CARD", "IBAN_CODE", "EMAIL_ADDRESS", "US_SSN", "IP_ADDRESS", "CRYPTO",
+})
+# Detections that depend on surrounding meaning, which a single short cell lacks.
+# spaCy tags product/brand/company names as PERSON and any place as LOCATION.
+CONTEXT_DEPENDENT_ENTITIES = frozenset({"PERSON", "LOCATION", "URL"})
+# DATE_TIME matches times, dates and random numbers; NRP (nationality/religion/political
+# group) fires on demonyms and generic adjectives (dbxredact drops it for the same reason).
+IGNORED_ENTITIES = frozenset({"DATE_TIME", "NRP"})
+
+# PERSON hits in cells with at least this many words had sentence context for NER.
+FREE_TEXT_MIN_WORDS = 4
+
+MIN_SUPPORT_RATIO = 0.3
+MIN_SUPPORT_HITS = 2
+DEFAULT_SCAN_SAMPLE_SIZE = 20
+
+_ISO_3166_ALPHA2 = frozenset(
+    "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN "
+    "BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ "
+    "DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL "
+    "GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM "
+    "JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME "
+    "MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP "
+    "NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD "
+    "SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO "
+    "TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW XK".split()
+)
+
+_US_STATES = frozenset(
+    s.lower() for s in (
+        "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE "
+        "NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY DC PR".split()
+        + [
+            "Alabama", "Alaska", "Arizona", "Arkansas", "California", "Colorado",
+            "Connecticut", "Delaware", "Florida", "Georgia", "Hawaii", "Idaho", "Illinois",
+            "Indiana", "Iowa", "Kansas", "Kentucky", "Louisiana", "Maine", "Maryland",
+            "Massachusetts", "Michigan", "Minnesota", "Mississippi", "Missouri", "Montana",
+            "Nebraska", "Nevada", "New Hampshire", "New Jersey", "New Mexico", "New York",
+            "North Carolina", "North Dakota", "Ohio", "Oklahoma", "Oregon", "Pennsylvania",
+            "Rhode Island", "South Carolina", "South Dakota", "Tennessee", "Texas", "Utah",
+            "Vermont", "Virginia", "Washington", "West Virginia", "Wisconsin", "Wyoming",
+            "District of Columbia", "Puerto Rico",
+        ]
+    )
+)
+
+
+def iban_mod97_valid(value: str) -> bool:
+    """ISO 13616 IBAN checksum: move the first 4 chars to the end, letters -> 10..35,
+    and the resulting integer mod 97 must equal 1."""
+    v = str(value).replace(" ", "").upper()
+    if len(v) < 15 or len(v) > 34 or not v.isalnum() or not v[:2].isalpha() or not v[2:4].isdigit():
+        return False
+    rearranged = v[4:] + v[:4]
+    digits = "".join(str(int(ch, 36)) for ch in rearranged)
+    return int(digits) % 97 == 1
+
+
+def swift_structure_valid(value: str) -> bool:
+    """SWIFT/BIC: 4-letter bank code, ISO-3166 country, 2-char location, optional
+    3-char branch. The country check rejects most uppercase words of length 8/11."""
+    v = str(value).strip()
+    if len(v) not in (8, 11) or v != v.upper() or not v.isalnum():
+        return False
+    return v[:4].isalpha() and v[4:6] in _ISO_3166_ALPHA2
+
+
+def column_name_context(column_name: Optional[str]) -> List[str]:
+    """Split a column name into lowercase words for Presidio's context enhancer.
+
+    Presidio's context words only boost a match when they appear near it. A short cell
+    ("234-56-7890") has no surrounding words, so built-in recognizers with low base
+    scores (US_SSN 0.5, PHONE_NUMBER 0.4) never cleared the threshold even in a column
+    literally named ``ssn``. The column name is the context a structured cell lacks.
+    """
+    if not column_name:
+        return []
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(column_name))
+    return [t for t in re.split(r"[^A-Za-z0-9]+", s.lower()) if len(t) >= 2]
+
+
+def _ignore_hit(entity_type: str, matched_text: str) -> bool:
+    """Shared post-filter for cell-level hits (modeled on dbxredact should_ignore_entity)."""
+    if entity_type in IGNORED_ENTITIES:
+        return True
+    text = matched_text.strip()
+    if entity_type not in VALIDATED_ENTITIES and len(text) <= 2:
+        return True
+    if entity_type == "LOCATION":
+        if text.lower() in _US_STATES:
+            return True  # a state alone is not PII (variables.yml pi_classification_rules)
+        if len(text) <= 3 and text.isupper():
+            return True  # country / region codes: US, UK, NYC
+    return False
+
+
 def get_analyzer_engine(
     model_name: str = "en_core_web_md",
     add_pci: bool = True,
     add_phi: bool = True,
 ) -> AnalyzerEngine:
-    """Initialize Presidio AnalyzerEngine with PCI/PHI recognizers."""
+    """Initialize Presidio AnalyzerEngine with PCI/PHI recognizers.
+
+    Presidio compiles every pattern with IGNORECASE by default, so all-caps shapes
+    (SWIFT, ICD-10, insurance IDs) must opt out with ``(?-i:...)``. Without that, the
+    SWIFT pattern matched any 8- or 11-letter word ("Canadian", "Customer").
+    """
     try:
         from presidio_analyzer import AnalyzerEngine, PatternRecognizer, Pattern
         from presidio_analyzer.nlp_engine import NlpEngineProvider
@@ -51,14 +204,27 @@ def get_analyzer_engine(
     }).create_engine()
     analyzer = AnalyzerEngine(nlp_engine=nlp_engine)
 
+    class _ValidatedPatternRecognizer(PatternRecognizer):
+        """PatternRecognizer whose matches must pass ``validator``.
+
+        Return ``validator_pass`` (None keeps the pattern score, True raises it to 1.0)
+        on success; False drops the match.
+        """
+
+        def __init__(self, *args, validator=None, validator_pass=None, **kwargs):
+            self._validator = validator
+            self._validator_pass = validator_pass
+            super().__init__(*args, **kwargs)
+
+        def validate_result(self, pattern_text):  # noqa: D401 -- Presidio hook
+            if self._validator is None:
+                return None
+            return self._validator_pass if self._validator(pattern_text) else False
+
     if add_pci:
         # Card patterns stay under CREDIT_CARD (subject to the Luhn gate in
         # classify_column). IBAN and SWIFT/BIC are NOT Luhn-checkable numbers, so they
-        # must NOT be emitted as CREDIT_CARD -- doing so sent them through the Luhn
-        # filter, which dropped every SWIFT/BIC (a non-numeric value fails Luhn) and
-        # left it classified None (MG-17). Give them their own recognizers emitting
-        # IBAN_CODE / SWIFT_CODE (both already in the PCI entity_map) so they are
-        # detected as PCI and bypass the card-only Luhn check.
+        # must NOT be emitted as CREDIT_CARD; they get their own recognizers.
         card_patterns = [
             Pattern(
                 name="credit_card_basic", regex=r"\b(?:\d[ -]*?){13,19}\b", score=0.5
@@ -73,80 +239,84 @@ def get_analyzer_engine(
             supported_entity="CREDIT_CARD",
             patterns=card_patterns,
             context=[
-                "credit",
-                "card",
-                "visa",
-                "mastercard",
-                "amex",
-                "discover",
-                "payment",
-                "cvv",
-                "cvc",
-                "expiry",
-                "expiration",
-                "cardholder",
-                "pan",
-                "primary account",
+                "credit", "card", "visa", "mastercard", "amex", "discover", "payment",
+                "cvv", "cvc", "expiry", "expiration", "cardholder", "pan", "primary account",
             ],
         )
         analyzer.registry.add_recognizer(pci_recognizer)
-        iban_recognizer = PatternRecognizer(
+        # IBAN: mod-97 checksum validated (a passing match scores 1.0, a failing one is dropped).
+        analyzer.registry.add_recognizer(_ValidatedPatternRecognizer(
             supported_entity="IBAN_CODE",
+            name="dbxmetagen_iban",
             patterns=[Pattern(
-                name="iban",
-                regex=r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b",  # At least 15 chars total
-                score=0.8,
+                name="iban", regex=r"\b[A-Za-z]{2}\d{2}[A-Za-z0-9]{11,30}\b", score=0.5,
             )],
             context=["iban", "bank", "account", "payment", "wire", "transfer"],
-        )
-        analyzer.registry.add_recognizer(iban_recognizer)
-        swift_recognizer = PatternRecognizer(
+            validator=iban_mod97_valid,
+            validator_pass=True,
+        ))
+        # SWIFT/BIC: case-sensitive, ISO country check, and a base score BELOW the
+        # default 0.6 threshold so a column-name context word (swift/bic/bank) is needed.
+        analyzer.registry.add_recognizer(_ValidatedPatternRecognizer(
             supported_entity="SWIFT_CODE",
+            name="dbxmetagen_swift",
             patterns=[Pattern(
-                name="swift", regex=r"\b[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?\b", score=0.8
+                name="swift", regex=r"(?-i:\b[A-Z]{6}[A-Z0-9]{2}(?:[A-Z0-9]{3})?\b)", score=0.4,
             )],
-            context=["swift", "bic", "bank", "wire", "transfer", "payment"],
-        )
-        analyzer.registry.add_recognizer(swift_recognizer)
+            context=["swift", "bic", "bank"],
+            validator=swift_structure_valid,
+            validator_pass=None,
+        ))
 
     if add_phi:
-        # PHI patterns for medical data
-        phi_patterns = [
-            Pattern(name="mrn", regex=r"\bMRN[:\s]*\d{6,10}\b", score=0.8),
-            Pattern(
-                name="patient_id",
-                regex=r"\b(?:PT|PAT|PATIENT)[:\s-]*\d{6,10}\b",
-                score=0.8,
-            ),
-            Pattern(name="health_insurance", regex=r"\b[A-Z]{3}\d{9,12}\b", score=0.7),
-            Pattern(
-                name="medical_license",
-                regex=r"\b(?:MD|DO|NP|RN)[:\s-]*\d{6,10}\b",
-                score=0.7,
-            ),
-            Pattern(
-                name="diagnosis_code", regex=r"\b[A-Z]\d{2}\.?\d{1,2}\b", score=0.6
-            ),
-            Pattern(
-                name="prescription_number", regex=r"\bRX[:\s-]*\d{6,12}\b", score=0.7
-            ),
-        ]
-        phi_recognizer = PatternRecognizer(
+        # Prefix-anchored identifiers: the prefix itself is the evidence.
+        analyzer.registry.add_recognizer(PatternRecognizer(
             supported_entity="MEDICAL_RECORD_NUMBER",
-            patterns=phi_patterns,
-            context=[
-                "mrn",
-                "medical",
-                "record",
-                "patient",
-                "health",
-                "insurance",
-                "diagnosis",
-                "prescription",
-                "doctor",
+            name="dbxmetagen_mrn",
+            patterns=[
+                Pattern(name="mrn", regex=r"\bMRN[:\s#-]*\d{6,10}\b", score=0.8),
+                Pattern(
+                    name="patient_id",
+                    regex=r"\b(?:PT|PAT|PATIENT)[:\s#-]*\d{6,10}\b",
+                    score=0.8,
+                ),
+                Pattern(name="prescription_number", regex=r"\bRX[:\s#-]*\d{6,12}\b", score=0.7),
             ],
-        )
-        analyzer.registry.add_recognizer(phi_recognizer)
+            context=["mrn", "medical", "record", "patient", "chart", "prescription"],
+        ))
+        analyzer.registry.add_recognizer(PatternRecognizer(
+            supported_entity="MEDICAL_LICENSE",
+            name="dbxmetagen_medical_license",
+            patterns=[Pattern(
+                name="medical_license",
+                regex=r"(?-i:\b(?:MD|DO|NP|RN)[:\s-]*\d{6,10}\b)",
+                score=0.6,
+            )],
+            context=["license", "licence", "physician", "doctor", "nurse", "provider"],
+        ))
+        # Bare shapes (no prefix) are far too common in business data (order refs,
+        # SKUs) to stand alone: base score below threshold, column-name context needed.
+        analyzer.registry.add_recognizer(PatternRecognizer(
+            supported_entity="HEALTH_INSURANCE_NUMBER",
+            name="dbxmetagen_health_insurance",
+            patterns=[Pattern(
+                name="health_insurance", regex=r"(?-i:\b[A-Z]{3}\d{9,12}\b)", score=0.4,
+            )],
+            context=[
+                "insurance", "insured", "member", "subscriber", "policy", "payer",
+                "medicare", "medicaid", "hicn", "mbi", "beneficiary",
+            ],
+        ))
+        analyzer.registry.add_recognizer(PatternRecognizer(
+            supported_entity="ICD10_CODE",
+            name="dbxmetagen_icd10",
+            patterns=[Pattern(
+                name="diagnosis_code",
+                regex=r"(?-i:\b[A-TV-Z]\d[0-9A-Z](?:\.[0-9A-Z]{1,4})?\b)",
+                score=0.4,
+            )],
+            context=["diagnosis", "icd", "dx", "condition", "indication"],
+        ))
 
     return analyzer
 
@@ -157,6 +327,7 @@ def analyze_column(
     entities: Optional[List[str]] = None,
     language: str = "en",
     score_threshold: float = 0.5,
+    context: Optional[List[str]] = None,
 ) -> List[List[RecognizerResult]]:
     """
     Analyze each cell in a column for PII/PHI/PCI entities.
@@ -171,6 +342,7 @@ def analyze_column(
                 language=language,
                 entities=entities,
                 score_threshold=score_threshold,
+                context=context or None,
             )
             results.append(analysis)
         except Exception as e:
@@ -179,120 +351,126 @@ def analyze_column(
     return results
 
 
+def _distinct_scan_values(column_data: List[Any], limit: Optional[int] = None) -> List[str]:
+    """Distinct non-empty string values, in first-seen order, capped at ``limit``."""
+    seen, out = set(), []
+    for v in column_data:
+        if v is None:
+            continue
+        s = str(v).strip()
+        if not s or s.lower() in ("none", "nan", "null") or s in seen:
+            continue
+        seen.add(s)
+        out.append(s)
+        if limit and len(out) >= limit:
+            break
+    return out
+
+
+def required_support(n_values: int) -> int:
+    """Hits needed for a non-validated entity to count: max(2, 30% of n), capped at n."""
+    if n_values <= 0:
+        return 1
+    return min(n_values, max(MIN_SUPPORT_HITS, math.ceil(MIN_SUPPORT_RATIO * n_values)))
+
+
+def analyze_column_evidence(
+    analyzer: AnalyzerEngine,
+    column_name: str,
+    column_data: List[Any],
+    score_threshold: float = 0.5,
+    max_values: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Grade Presidio evidence for one column.
+
+    Returns ``{"column", "classification", "evidence", "n_values", "entities"}`` where
+    ``entities`` holds per-type counts (never matched values -- the log table stores this)
+    and ``evidence`` is strong | moderate | weak | none (see module policy above).
+    ``classification`` keeps its historical meaning ("PII", "PCI, PII", "Non-sensitive"),
+    computed from strong/moderate entities only.
+    """
+    values = _distinct_scan_values(column_data, max_values)
+    n = len(values)
+    need = required_support(n)
+    results = analyze_column(
+        analyzer, values, score_threshold=score_threshold,
+        context=column_name_context(column_name),
+    )
+    hits: Dict[str, int] = {}
+    text_hits: Dict[str, int] = {}
+    max_score: Dict[str, float] = {}
+    for cell_str, cell_results in zip(values, results):
+        is_free_text = len(cell_str.split()) >= FREE_TEXT_MIN_WORDS
+        cell_entities: Dict[str, float] = {}
+        for res in cell_results:
+            etype = res.entity_type
+            if etype not in ENTITY_CATEGORY:
+                continue
+            matched = cell_str[res.start:res.end]
+            if _ignore_hit(etype, matched):
+                continue
+            # CREDIT_CARD: validate the matched text with Luhn (not the score).
+            if etype == "CREDIT_CARD" and not luhn_checksum(matched):
+                continue
+            cell_entities[etype] = max(cell_entities.get(etype, 0.0), float(res.score))
+        for etype, sc in cell_entities.items():  # count each entity once per value
+            hits[etype] = hits.get(etype, 0) + 1
+            if is_free_text:
+                text_hits[etype] = text_hits.get(etype, 0) + 1
+            max_score[etype] = max(max_score.get(etype, 0.0), sc)
+
+    entities, strong_cats, moderate_cats = [], set(), set()
+    for etype in sorted(hits):
+        if etype in VALIDATED_ENTITIES:
+            kind, meets = "validated", True
+        elif etype in CONTEXT_DEPENDENT_ENTITIES:
+            kind = "context"
+            meets = hits[etype] >= need or (
+                etype == "PERSON" and text_hits.get(etype, 0) >= 1
+            )
+        else:
+            kind, meets = "pattern", hits[etype] >= need
+        cat = ENTITY_CATEGORY[etype]
+        if meets and kind in ("validated", "pattern"):
+            strong_cats.add(cat)
+        elif meets:
+            moderate_cats.add(cat)
+        entities.append({
+            "type": etype,
+            "category": cat,
+            "hits": hits[etype],
+            "max_score": round(max_score[etype], 2),
+            "kind": kind,
+            "meets_support": meets,
+        })
+    if strong_cats:
+        evidence = "strong"
+    elif moderate_cats:
+        evidence = "moderate"
+    elif entities:
+        evidence = "weak"
+    else:
+        evidence = "none"
+    cats = strong_cats | moderate_cats
+    return {
+        "column": column_name,
+        "classification": ", ".join(sorted(cats)) if cats else "Non-sensitive",
+        "evidence": evidence,
+        "n_values": n,
+        "entities": entities,
+    }
+
+
 def classify_column(
     analyzer: AnalyzerEngine,
     column_name: str,
     column_data: List[Any],
     score_threshold: float = 0.5,
 ) -> Tuple[str, List[str]]:
-    """
-    Classify a column as PII, PHI, PCI, or Non-sensitive.
-    Returns the detected type and a list of detected entities.
-    Filters out overly aggressive entities and applies score thresholds.
-    """
-    entity_map = {
-        "PII": [
-            "PERSON",
-            "EMAIL_ADDRESS",
-            "PHONE_NUMBER",
-            "ADDRESS",
-            "NRP",
-            "LOCATION",
-            "IP_ADDRESS",
-            "URL",
-            "CRYPTO",
-            "US_SSN",
-            "US_DRIVER_LICENSE",
-            "US_PASSPORT",
-            "US_ITIN",
-            "UK_NHS",
-            "UK_NINO",
-            "IT_FISCAL_CODE",
-            "IT_DRIVER_LICENSE",
-            "IT_VAT_CODE",
-            "IT_PASSPORT",
-            "IT_IDENTITY_CARD",
-            "ES_NIF",
-            "ES_NIE",
-            "PL_PESEL",
-            "SG_NRIC_FIN",
-            "SG_UEN",
-            "AU_ABN",
-            "AU_ACN",
-            "AU_TFN",
-            "AU_MEDICARE",
-            "IN_PAN",
-            "IN_AADHAAR",
-            "IN_VEHICLE_REGISTRATION",
-            "IN_VOTER_ID",
-            "IN_PASSPORT",
-            "FI_PERSONAL_ID",
-        ],
-        "PHI": [
-            "MEDICAL_LICENSE",
-            "MEDICAL_RECORD_NUMBER",
-            "MRN",
-            "HEALTH_INSURANCE_NUMBER",
-            "PATIENT_NAME",
-            "PATIENT_ID",
-            "PATIENT_MRN",
-            "PATIENT_SSN",
-            "PATIENT_DOB",
-            "PATIENT_GENDER",
-            "PATIENT_RACE",
-            "PATIENT_ETHNICITY",
-            "PATIENT_ADDRESS",
-            "PATIENT_PHONE",
-            "PATIENT_EMAIL",
-            "PATIENT_ZIP",
-        ],
-        "PCI": [
-            "CREDIT_CARD",
-            "US_BANK_NUMBER",
-            "IBAN_CODE",
-            "CREDIT_CARD_NUMBER",
-            "CREDIT_CARD_EXPIRATION_DATE",
-            "CREDIT_CARD_CVV",
-            "CREDIT_CARD_HOLDER_NAME",
-            "CREDIT_CARD_ISSUER",
-            "CREDIT_CARD_TYPE",
-            "CREDIT_CARD_NETWORK",
-            "SWIFT_CODE",
-            "ABA_NUMBER",
-            "BANK_ACCOUNT_NUMBER",
-        ],
-    }
-
-    entities_to_ignore = {}
-    entities_to_ignore = {
-        "DATE_TIME",  # Too aggressive - matches times, dates, and random numbers
-    }
-
-    detected_types = set()
-    detected_entities = set()
-    results = analyze_column(analyzer, column_data, score_threshold=score_threshold)
-
-    for cell_value, cell_results in zip(column_data, results):
-        cell_str = str(cell_value) if cell_value is not None else ""
-        for res in cell_results:
-            # Skip ignored entities
-            if res.entity_type in entities_to_ignore:
-                continue
-            # For CREDIT_CARD, validate using Luhn checksum on the matched text
-            # (not the confidence score). Extract matched text from cell_str using start:end.
-            if res.entity_type == "CREDIT_CARD":
-                matched_text = cell_str[res.start:res.end]
-                if not luhn_checksum(matched_text):
-                    continue
-
-            for typ, ents in entity_map.items():
-                if res.entity_type in ents:
-                    detected_types.add(typ)
-                    detected_entities.add(res.entity_type)
-
-    if not detected_types:
-        return "Non-sensitive", []
-    return ", ".join(sorted(detected_types)), sorted(detected_entities)
+    """Back-compat wrapper: (classification, entity types that met the column policy)."""
+    ev = analyze_column_evidence(analyzer, column_name, column_data, score_threshold)
+    met = sorted(e["type"] for e in ev["entities"] if e["meets_support"])
+    return ev["classification"], met
 
 
 @lru_cache(maxsize=4)
@@ -315,62 +493,110 @@ def process_table(
     config: MetadataConfig,
     data: Dict[str, Any],
     score_threshold: float = 0.5,
+    scan_values: Optional[Dict[str, List[Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Process the input data, classify each column, and save results.
+    Grade Presidio evidence for every column of a prompt chunk and save a log file.
 
     Args:
         config: MetadataConfig with catalog/schema info
-        data: Dictionary with column_contents (columns and data)
-        score_threshold: Minimum confidence score for Presidio matches (0.0-1.0).
-                        Higher values reduce false positives but may miss some PII.
-                        Recommended: 0.5 for balanced, 0.6-0.7 for stricter filtering.
+        data: Dictionary with column_contents (columns and data) -- the LLM's sample
+        score_threshold: Minimum Presidio score for a cell-level match (0.0-1.0).
+        scan_values: Optional {column: values} drawn from the larger per-table sample
+            pool. Presidio runs locally, so scanning ~20 distinct values costs no LLM
+            tokens and gives the support rule enough data to separate a recurring
+            pattern from a one-off coincidence. Falls back to the LLM sample.
     """
     current_date = datetime.now().strftime("%Y%m%d")
     current_timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
     output_dir = f"/Volumes/{config.catalog_name}/{config.schema_name}/{config.volume_name}/generated_metadata/{sanitize_user_identifier(config.current_user)}/{current_date}/presidio_logs"
-
-    # Create directory for UC volumes (they don't auto-create)
-    os.makedirs(output_dir, exist_ok=True)
 
     model_name = getattr(config, "spacy_model_names", "en_core_web_md")
     analyzer = get_cached_analyzer_engine(model_name=model_name)
     column_contents = data.get("column_contents", {})
     columns = column_contents.get("columns", [])
     data_rows = column_contents.get("data", [])
+    max_values = int(getattr(config, "pi_scan_sample_size", DEFAULT_SCAN_SAMPLE_SIZE) or 0) or None
     results = []
 
     logging.info(
-        f"Analyzing {len(columns)} columns with score threshold {score_threshold}"
+        "Analyzing %d columns with score threshold %s", len(columns), score_threshold
     )
 
     for idx, col in enumerate(columns):
-        column_data = [row[idx] for row in data_rows]
-        col_type, entities = classify_column(
-            analyzer, col, column_data, score_threshold=score_threshold
+        column_data = None
+        if scan_values is not None:
+            column_data = scan_values.get(col)
+        if not column_data:
+            column_data = [row[idx] for row in data_rows]
+        ev = analyze_column_evidence(
+            analyzer, col, column_data, score_threshold=score_threshold,
+            max_values=max_values,
         )
-        results.append(
-            {"column": col, "classification": col_type, "entities": entities}
-        )
+        results.append(ev)
+        # Security: entity types and counts only, never matched values.
         logging.info(
-            f"Column '{col}' classified as '{col_type}' with entities: {entities}"
+            "Column '%s': evidence=%s classification=%s entities=%s",
+            col, ev["evidence"], ev["classification"],
+            [f"{e['type']}:{e['hits']}/{ev['n_values']}" for e in ev["entities"]],
         )
 
     output_path = os.path.join(
         output_dir, f"presidio_column_classification_results_{current_timestamp}.txt"
     )
     try:
+        # Create directory for UC volumes (they don't auto-create)
+        os.makedirs(output_dir, exist_ok=True)
         with open(output_path, "w") as f:
             f.write(f"Presidio Analysis Results (score_threshold={score_threshold})\n")
             f.write("=" * 80 + "\n\n")
             for res in results:
-                f.write(
-                    f"{res['column']}: {res['classification']} ({', '.join(res['entities'])})\n"
-                )
+                f.write(f"{res['column']}: {format_column_evidence(res)}\n")
         logging.info(f"Results saved to {output_path}")
     except Exception as e:
         logging.error(f"Failed to save results: {e}")
     return results
+
+
+def format_column_evidence(res: Dict[str, Any]) -> str:
+    """One-line human/LLM-readable summary of a column's graded Presidio evidence."""
+    ents = res.get("entities") or []
+    if not ents:
+        return "no detections"
+    n = res.get("n_values", "?")
+    parts = []
+    for e in ents:
+        if isinstance(e, str):  # legacy shape: bare entity names
+            parts.append(e)
+            continue
+        label = {
+            "validated": "validated",
+            "pattern": "pattern",
+            "context": "NER/context hint",
+        }.get(e.get("kind"), e.get("kind", ""))
+        support = "" if e.get("meets_support") else ", below support"
+        parts.append(f"{e['type']} {e['hits']}/{n} values ({label}{support})")
+    return f"{res.get('evidence', 'unknown')} evidence: " + "; ".join(parts)
+
+
+def format_pi_evidence(deterministic_results: Any) -> str:
+    """Render ``detect_pi`` JSON as per-column evidence lines for the PI prompt.
+
+    The LLM used to receive a verdict per column ("classification": "PII") that it was
+    told to treat as ground truth. It now sees counts and evidence strength instead.
+    Returns "" when there is nothing to render.
+    """
+    if not deterministic_results:
+        return ""
+    try:
+        data = (
+            json.loads(deterministic_results)
+            if isinstance(deterministic_results, str) else deterministic_results
+        )
+        rows = data.get("deterministic_results", []) if isinstance(data, dict) else []
+    except (ValueError, TypeError, AttributeError):
+        return str(deterministic_results)
+    return "\n".join(f"- {r.get('column')}: {format_column_evidence(r)}" for r in rows)
 
 
 def ensure_spacy_model(model_name: str = "en_core_web_md"):
@@ -398,7 +624,10 @@ def ensure_spacy_model(model_name: str = "en_core_web_md"):
         )
 
 
-def detect_pi(config, input_data: Dict[str, Any]) -> str:
+def detect_pi(
+    config, input_data: Dict[str, Any],
+    scan_values: Optional[Dict[str, List[Any]]] = None,
+) -> str:
     """
     Main function to process input data for PII/PHI/PCI detection.
     Uses presidio_score_threshold from config (default 0.6) to filter results.
@@ -409,6 +638,8 @@ def detect_pi(config, input_data: Dict[str, Any]) -> str:
     logging.info(
         f"Starting PII/PHI/PCI detection with score threshold {score_threshold}"
     )
-    results = process_table(config, input_data, score_threshold=score_threshold)
+    results = process_table(
+        config, input_data, score_threshold=score_threshold, scan_values=scan_values,
+    )
     logging.info("Detection process completed.")
     return json.dumps({"deterministic_results": results})

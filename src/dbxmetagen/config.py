@@ -167,6 +167,7 @@ class MetadataConfig:
             "custom_endpoint_secret_key",
             "build_knowledge_graph",
             "presidio_score_threshold",
+            "pi_scan_sample_size",
         ],
     }
     MODEL_PARAMS = {}
@@ -335,6 +336,7 @@ class MetadataConfig:
 
         self.columns_per_call = int(getattr(self, "columns_per_call", 5))
         self.sample_size = int(getattr(self, "sample_size", 5))
+        self.pi_scan_sample_size = int(getattr(self, "pi_scan_sample_size", 20) or 0)
         self.allow_data_in_comments = _parse_bool(
             getattr(self, "allow_data_in_comments", True)
         )

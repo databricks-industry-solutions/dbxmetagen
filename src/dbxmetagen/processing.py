@@ -2761,7 +2761,7 @@ def get_generated_metadata_data_aware(
     chat_response = None
     # Table-level lookups (tags, constraints, comment, KB, ontology, ...) are
     # fetched once and shared by every chunk's prompt.
-    table_context = TableContext()
+    table_context = TableContext(scan_pool=pool if config.mode == "pi" else None)
     for i, chunk_columns in enumerate(column_chunks):
         sampled_chunk = select_chunk_rows(pool, chunk_columns, int(config.sample_size))
         prompt = PromptFactory.create_prompt(
