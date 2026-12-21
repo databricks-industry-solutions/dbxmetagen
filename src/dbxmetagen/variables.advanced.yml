@@ -20,6 +20,9 @@ variables:
   presidio_score_threshold:
     description: Minimum confidence score for Presidio PII detection (0.0-1.0). Higher values reduce false positives. Recommended 0.5-0.7.
     default: 0.6
+  pi_scan_sample_size:
+    description: Max distinct non-null values per column that Presidio scans in PI mode (drawn from the per-table sample pool, never sent to the LLM). Non-validated entity types must recur in max(2, 30%) of the scanned values to count as column-level evidence, so a larger scan separates real patterns from coincidences. 0 = scan only the LLM sample rows.
+    default: 20
   chat_completion_type:
     description: |
       Stubbed out for future use.
