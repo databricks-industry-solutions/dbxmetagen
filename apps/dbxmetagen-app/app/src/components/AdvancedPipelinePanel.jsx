@@ -104,6 +104,10 @@ export default function AdvancedPipelinePanel({
       .finally(() => setBundlesLoading(false))
   }, [])
 
+  // Deployed twin job set; the toggle only exists when both pipelines were deployed ('all').
+  const [computeMode, setComputeMode] = useState('all')
+  const serverless = computeMode === 'all' ? useServerless : computeMode !== 'classic'
+
   useEffect(() => {
     cachedFetchObj('/api/config', {}, TTL.CONFIG).then(({ data: cfg }) => {
       if (!cfg) return
@@ -117,6 +121,7 @@ export default function AdvancedPipelinePanel({
       // Seed apply_ddl / federation_mode from config too (the old form did this).
       if (typeof cfg.apply_ddl === 'boolean') setApplyDdl(cfg.apply_ddl)
       if (typeof cfg.federation_mode === 'boolean') setFederationMode(cfg.federation_mode)
+      setComputeMode(cfg.compute_mode || 'all')
     })
   }, [])
 
@@ -189,7 +194,7 @@ export default function AdvancedPipelinePanel({
         ...(entityTagKey !== 'entity_type' ? { entity_tag_key: entityTagKey } : {}),
       },
     }
-    const suffix = useServerless ? '_full_analytics_pipeline_serverless' : '_full_analytics_pipeline'
+    const suffix = serverless ? '_full_analytics_pipeline_serverless' : '_full_analytics_pipeline'
     const newRun = await runJob(suffix, params, 'pipeline')
     if (newRun?.run_id) {
       startedRunIdRef.current = newRun.run_id
@@ -321,11 +326,13 @@ export default function AdvancedPipelinePanel({
           className="btn-primary btn-md">
           {isRunning ? 'Running…' : (tableCount > 0 ? `Run pipeline (${tableCount} table${tableCount === 1 ? '' : 's'})` : 'Run analytics pipeline')}
         </button>
+        {computeMode === 'all' && (<>
         <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
           <input type="checkbox" checked={useServerless} onChange={e => onServerlessChange?.(e.target.checked)} />
           Serverless compute
         </label>
         <InfoTip text="Run the pipeline on serverless compute instead of classic ML clusters. Faster cold-start, no cluster management." />
+        </>)}
       </div>
       {(runError || runFailure) && (
         <div className="text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-900/20 rounded-md px-3 py-2">

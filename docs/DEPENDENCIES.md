@@ -17,7 +17,7 @@ Versions below are the pinned resolutions from the committed `requirements.txt`
 | mlflow | 3.11.1 | Apache 2.0 | https://github.com/mlflow/mlflow |
 | openai | 1.56.1 | Apache 2.0 | https://github.com/openai/openai-python |
 | cloudpickle | 3.1.0 | BSD 3-Clause | https://github.com/cloudpipe/cloudpickle |
-| pydantic | 2.10.3 | MIT | https://github.com/pydantic/pydantic |
+| pydantic | >=2.10.3,<2.11 | MIT | https://github.com/pydantic/pydantic |
 | ydata-profiling | >=4.12.1,<5 | MIT | https://github.com/ydataai/ydata-profiling |
 | databricks-langchain | 0.4.0 | Apache 2.0 | https://github.com/databricks/databricks-ai-bridge |
 | databricks-sdk | 0.68.0 | Apache 2.0 | https://github.com/databricks/databricks-sdk-py |

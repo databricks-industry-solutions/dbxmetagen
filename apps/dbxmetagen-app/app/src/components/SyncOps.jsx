@@ -26,6 +26,7 @@ export default function SyncOps({ onNavigate }) {
   const [lakebaseError, setLakebaseError] = useState(null)
   const [mcpDropExisting, setMcpDropExisting] = useState(false)
   const [mcpError, setMcpError] = useState(null)
+  const [computeMode, setComputeMode] = useState('all')
 
   useEffect(() => {
     cachedFetchObj('/api/config', {}, TTL.CONFIG).then(({ data: cfg, error: cfgErr }) => {
@@ -34,6 +35,7 @@ export default function SyncOps({ onNavigate }) {
         setCatalogName(cfg.catalog_name || '')
         setSchemaName(cfg.schema_name || '')
         setLakebaseConfigured(!!cfg.lakebase_configured)
+        setComputeMode(cfg.compute_mode || 'all')
       }
     })
   }, [])
@@ -69,7 +71,8 @@ export default function SyncOps({ onNavigate }) {
     setLakebaseError(null)
     // runJob returns null (and sets the shared runError banner) on failure rather
     // than throwing, so check the return value instead of relying on a catch.
-    const run = await runJob('sync_graph_lakebase', {
+    // Serverless twin unless only the classic set was deployed (no per-run toggle here).
+    const run = await runJob(computeMode === 'classic' ? 'sync_graph_lakebase' : 'sync_graph_lakebase_serverless', {
       catalog_name: catalogName, schema_name: schemaName,
       extra_params: { ...(lakebaseCatalog ? { lakebase_catalog: lakebaseCatalog } : {}) },
     }, 'lakebase')

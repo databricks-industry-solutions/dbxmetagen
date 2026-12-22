@@ -231,6 +231,13 @@ class TestReplaceCommentInDDL:
         result = replace_comment_in_ddl(ddl, "Reviewed email desc")
         assert result == 'COMMENT ON COLUMN cat.sch.t.email IS "Reviewed email desc";'
 
+    def test_column_comment_serverless_client_version(self, monkeypatch):
+        """Serverless reports a non-numeric runtime ("client.X.Y"); it must get DBR 16+ syntax."""
+        monkeypatch.setenv("DATABRICKS_RUNTIME_VERSION", "client.4.10")
+        ddl = 'COMMENT ON COLUMN cat.sch.t.email IS "Old email desc";'
+        result = replace_comment_in_ddl(ddl, "Reviewed email desc")
+        assert result == 'COMMENT ON COLUMN cat.sch.t.email IS "Reviewed email desc";'
+
     def test_no_match_returns_unchanged(self):
         """DDL that doesn't match any comment pattern returns as-is."""
         ddl = "ALTER TABLE t ADD COLUMN new_col STRING;"

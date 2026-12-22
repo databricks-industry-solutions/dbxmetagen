@@ -1,0 +1,48 @@
+resources:
+  jobs:
+    sync_graph_lakebase_serverless_job:
+      name: "${var.app_name}${var.app_name_suffix}_sync_graph_lakebase_serverless"
+      # run_as: intentionally not set, so this job runs as the identity that deploys the
+      # bundle (a user or a service principal). To run it as a DIFFERENT service principal,
+      # uncomment the next line and set var.run_as to that SP in your overrides (see
+      # variables.yml for the role prerequisite).
+      # run_as: ${var.run_as}
+      budget_policy_id: ${var.budget_policy_id}
+
+      permissions:
+        - service_principal_name: ${resources.apps.dbxmetagen_app.service_principal_client_id}
+          level: CAN_MANAGE_RUN
+
+      email_notifications:
+        on_failure:
+          - ${var.alert_email}
+
+      parameters:
+        - name: catalog_name
+          default: ${var.catalog_name}
+        - name: schema_name
+          default: ${var.schema_name}
+        - name: lakebase_catalog
+          default: ${var.lakebase_catalog}
+        - name: lakebase_instance_name
+          default: ${var.lakebase_instance_name}
+
+      tasks:
+        - task_key: sync_to_lakebase
+          environment_key: default
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 14400
+          notebook_task:
+            notebook_path: ../../../notebooks/sync_graph_to_lakebase.py
+            base_parameters:
+              source_catalog: "{{job.parameters.catalog_name}}"
+              source_schema: "{{job.parameters.schema_name}}"
+              lakebase_catalog: "{{job.parameters.lakebase_catalog}}"
+              lakebase_instance_name: "{{job.parameters.lakebase_instance_name}}"
+
+      # No wheel: the notebook only needs databricks-sdk>=0.81, which it %pip installs itself.
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "4"

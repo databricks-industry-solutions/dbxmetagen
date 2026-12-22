@@ -384,7 +384,7 @@ In the full analytics pipeline, `build_ontology_vector_index` runs after `build_
 
 ## Cluster Customization
 
-All job clusters are defined in `resources/jobs/*.job.yml` under the `job_clusters` key. To add custom tags, spark config, or change instance types, edit the `new_cluster` block directly.
+All job clusters are defined in `resources/jobs/classic/*.job.yml` under the `job_clusters` key. To add custom tags, spark config, or change instance types, edit the `new_cluster` block directly.
 
 ### Adding Custom Tags
 
@@ -431,7 +431,8 @@ Instead of editing each YAML, set custom tags via a cluster policy (recommended 
 ## Compatibility
 
 **Databricks Runtime:**
-- Tested: DBR 14.3 LTS, 15.4 LTS, 16.4 LTS (+ ML versions)
+- Current: DBR 17.3 LTS ML (classic jobs) and serverless environment version 4; the integration tests also cover DBR 17.3 LTS standard
+- Previously tested: DBR 14.3 LTS, 15.4 LTS, 16.4 LTS (+ ML versions)
 - Views: Only DBR 16.4+
 - Excel: ML runtimes only (use TSV on standard runtimes)
 

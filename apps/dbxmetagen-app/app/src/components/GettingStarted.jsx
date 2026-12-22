@@ -250,7 +250,7 @@ export default function GettingStarted({ onNavigate, onStartTour }) {
         <h2 className="heading-section mb-1">Use Your Metadata</h2>
         <p className="text-sm text-slate-500 dark:text-slate-400 mb-4">
           The outputs are standard Delta tables and Vector Search indexes — consumable from any tool, not just this app.
-          Genie spaces and the agent are built-in use cases, but you can also query the knowledge graph directly from notebooks, dashboards, or your own applications.
+          Genie Agents and the agent are built-in use cases, but you can also query the knowledge graph directly from notebooks, dashboards, or your own applications.
         </p>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <OutcomeCard
@@ -272,10 +272,10 @@ export default function GettingStarted({ onNavigate, onStartTour }) {
             linkLabel="Define Metric Views"
           />
           <OutcomeCard
-            title="Build a Genie Space"
+            title="Build a Genie Agent"
             description="Assemble a natural-language SQL interface so end users can ask business questions in plain English. Genie uses your descriptions, relationships, and metric views to write accurate SQL."
             onClick={() => onNavigate('genie')}
-            linkLabel="Build Genie Space"
+            linkLabel="Build Genie Agent"
           />
           <OutcomeCard
             title="Query Directly"

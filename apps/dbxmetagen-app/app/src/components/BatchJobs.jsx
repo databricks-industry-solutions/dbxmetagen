@@ -81,6 +81,9 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
   // Semantic Layer's foundation gate, not here.)
   const [genMenuOpen, setGenMenuOpen] = useState(false)
   const [skipKbEnrich, setSkipKbEnrich] = useState(false)
+  // Deployed twin job set (/api/config compute_mode). Only 'all' has both, so only then
+  // is the per-run serverless toggle shown; otherwise the mode fixes use_serverless.
+  const [computeMode, setComputeMode] = useState('all')
   const genMenuRef = useRef(null)
   const [importStatus, setImportStatus] = useState(null)
   const [availableModels, setAvailableModels] = useState(['databricks-claude-sonnet-4-6', 'databricks-gpt-oss-120b'])
@@ -243,7 +246,12 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
           use_customer_context: cfg.use_customer_context ?? prev.use_customer_context,
           include_lineage: cfg.include_lineage ?? prev.include_lineage,
           include_existing_table_comment: cfg.include_existing_table_comment ?? prev.include_existing_table_comment,
+          ...(cfg.compute_mode && cfg.compute_mode !== 'all' ? {
+            use_serverless: cfg.compute_mode !== 'classic',
+            build_kb_after: cfg.compute_mode !== 'classic' ? true : prev.build_kb_after,
+          } : {}),
         }))
+        setComputeMode(cfg.compute_mode || 'all')
         setApplyDdl(cfg.apply_ddl ?? false)
         setFederationMode(cfg.federation_mode ?? false)
         if (Array.isArray(cfg.available_models) && cfg.available_models.length) setAvailableModels(cfg.available_models)
@@ -729,10 +737,12 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
                       onChange={e => setSetting('build_kb_after', e.target.checked)} />
                     Build knowledge base after
                   </label>
+                  {computeMode === 'all' && (
                   <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer" title="Run on serverless Databricks compute (faster startup, no cluster to configure)">
                     <input type="checkbox" checked={settings.use_serverless} onChange={e => setSetting('use_serverless', e.target.checked)} />
                     Use serverless
                   </label>
+                  )}
                 </div>
               </div>
             </details>}

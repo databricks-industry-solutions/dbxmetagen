@@ -1,0 +1,103 @@
+resources:
+  jobs:
+    ontology_prediction_job:
+      name: "${var.app_name}${var.app_name_suffix}_ontology_prediction"
+      # run_as: intentionally not set, so this job runs as the identity that deploys the
+      # bundle (a user or a service principal). To run it as a DIFFERENT service principal,
+      # uncomment the next line and set var.run_as to that SP in your overrides (see
+      # variables.yml for the role prerequisite).
+      # run_as: ${var.run_as}
+      budget_policy_id: ${var.budget_policy_id}
+
+      permissions:
+        - service_principal_name: ${resources.apps.dbxmetagen_app.service_principal_client_id}
+          level: CAN_MANAGE_RUN
+
+      email_notifications:
+        on_failure:
+          - ${var.alert_email}
+
+      parameters:
+        - name: catalog_name
+          default: ${var.catalog_name}
+        - name: schema_name
+          default: ${var.schema_name}
+        - name: config_path
+          default: "configurations/ontology_config.yaml"
+        - name: ontology_bundle
+          default: "healthcare"
+        - name: context_catalog_name
+          default: ""
+        - name: context_schema_name
+          default: ""
+        - name: apply_ddl
+          default: "false"
+        - name: federation_mode
+          default: "false"
+
+      tasks:
+        # Stage 1: Build knowledge bases (parallel)
+        - task_key: build_knowledge_base
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 14400
+          environment_key: default
+          notebook_task:
+            notebook_path: ../../../notebooks/build_knowledge_base.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+
+        - task_key: build_column_kb
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 14400
+          environment_key: default
+          notebook_task:
+            notebook_path: ../../../notebooks/build_column_kb.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+
+        # Stage 2: Build ontology (table + column level)
+        - task_key: build_ontology
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 86400
+          depends_on:
+            - task_key: build_knowledge_base
+            - task_key: build_column_kb
+          environment_key: default
+          notebook_task:
+            notebook_path: ../../../notebooks/build_ontology.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              config_path: "{{job.parameters.config_path}}"
+              ontology_bundle: "{{job.parameters.ontology_bundle}}"
+              apply_ddl: "{{job.parameters.apply_ddl}}"
+              federation_mode: "{{job.parameters.federation_mode}}"
+              context_catalog_name: "{{job.parameters.context_catalog_name}}"
+              context_schema_name: "{{job.parameters.context_schema_name}}"
+
+        # Stage 3: Validate ontology
+        - task_key: validate_ontology
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 14400
+          depends_on:
+            - task_key: build_ontology
+          environment_key: default
+          notebook_task:
+            notebook_path: ../../../notebooks/validate_ontology.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              ontology_bundle: "{{job.parameters.ontology_bundle}}"
+
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "4"
+            dependencies:
+              - ../../../dist/*.whl

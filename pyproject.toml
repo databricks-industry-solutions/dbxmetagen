@@ -15,7 +15,10 @@ dependencies = [
     # Our openai usage (OpenAI(), chat.completions.create, response types) is stable on 1.x.
     "openai>=1.56.1,<2",
     "cloudpickle>=3.1.0,<4",
-    "pydantic==2.10.3",
+    # Range, not a hard pin: serverless env 4 ships 2.10.6 (same pydantic-core 2.27.2), so a
+    # 2.10.x range lets pip keep the base version instead of reinstalling on every cold start.
+    # Capped below 2.11 because only 2.10.x has been tested.
+    "pydantic>=2.10.3,<2.11",
     # NOTE: ydata-profiling is intentionally NOT a dependency. profiling.py is fully
     # Spark-native (APPROX_COUNT_DISTINCT / PERCENTILE_APPROX / DESCRIBE DETAIL); ydata
     # was declared historically but never imported. It dragged the numba/llvmlite/
@@ -60,7 +63,13 @@ pi-lg = ["spacy==3.8.7", "presidio-analyzer==2.2.358"]
 ontology = ["rdflib>=6.3.0", "pyoxigraph>=0.3.0"]
 
 [dependency-groups]
+# Deploy-time only: Python for DABs (resources/compute_mode.py), run by the CLI from .venv.
+bundle = [
+    "databricks-bundles==1.32.0",
+    "pyyaml>=6.0.1,<7",
+]
 dev = [
+    { include-group = "bundle" },
     "pre-commit>=4.0.1,<5",
     "pytest>=8.3.4",
     "rdflib>=6.3.0",

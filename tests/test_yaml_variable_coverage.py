@@ -56,6 +56,7 @@ class TestYAMLVariableCoverage:
             "job_table_names",  # Job-level default (table_names used instead)
             "policy_id",  # Bundle-level cluster policy, not a MetadataConfig param
             "budget_policy_id",  # Bundle-level serverless budget policy, not a MetadataConfig param
+            "compute_mode",  # Bundle-level twin job-set selector (resources/compute_mode.py) + app env
             "metadata_job_cluster",  # Bundle-level whole-cluster complex var (ML jobs), not a MetadataConfig param
             "lakebase_job_cluster",  # Bundle-level whole-cluster complex var (graph->Lakebase sync), not a MetadataConfig param
             "vs_endpoint_name",  # Bundle/job-level param for Vector Search, not a MetadataConfig param

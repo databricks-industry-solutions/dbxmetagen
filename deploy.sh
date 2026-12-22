@@ -33,6 +33,10 @@ if [ -z "${UV_INDEX_URL:-}" ]; then
     [ -n "$_pip_idx" ] && export UV_INDEX_URL="$_pip_idx" && echo "Using pip index-url for uv build: $UV_INDEX_URL"
 fi
 
+# The bundle's Python section (resources/compute_mode.py) runs from .venv. --inexact adds
+# the bundle group without removing a developer's existing packages.
+.venv/bin/python -c "import databricks.bundles, yaml" 2>/dev/null || uv sync --only-group bundle --inexact
+
 TARGET="dev"
 PROFILE="DEFAULT"
 SKIP_APP=false

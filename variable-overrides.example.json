@@ -4,6 +4,7 @@
   "schema_name": "metadata_results",
   "warehouse_id": "0123456789abcdef",
   "vs_endpoint_name": "dbxmetagen-vs",
+  "compute_mode": "serverless",
   "enable_obo": false,
 
   "_comment_optional": "Keys above are the minimal required set. The keys below are common OPTIONAL overrides (node type, cluster policy, serverless budget policy, alternate app name). JSON has no comments, so the _comment_* keys are documentation only -- DAB ignores unknown top-level keys, but delete them if your tooling is strict. Delete any optional key you do not need. For the FULL advanced set (run_as SP, OBO user_api_scopes, app_permissions, Lakebase) copy variable-overrides.advanced.example.json instead.",

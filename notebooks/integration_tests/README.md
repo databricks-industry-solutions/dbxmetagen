@@ -141,8 +141,8 @@ You can run individual test notebooks in Databricks:
 
 #### Wave E: E2E Cluster Compatibility
 - `test_e2e_serverless.py`: Full pipeline on Photon runtime
-- `test_e2e_ml_cluster.py`: Full pipeline on ML runtime (DBR 15.4)
-- `test_e2e_standard_cluster.py`: Full pipeline on standard runtime (DBR 16.4)
+- `test_e2e_ml_cluster.py`: Full pipeline on ML runtime (DBR 17.3 LTS ML)
+- `test_e2e_standard_cluster.py`: Full pipeline on standard runtime (DBR 17.3 LTS)
 
 #### Not in Job
 These exist but no job runs them; run them by hand when touching their area.
@@ -177,9 +177,9 @@ Integration tests use the **production `variables.yml`** file (located at repo r
 
 Integration tests use:
 - Single-node clusters (num_workers: 0) for most tests
-- Spark 15.4.x-cpu-ml-scala2.12 (ML runtime) for ETL tests
-- Spark 16.4.x-scala2.12 (standard runtime) for compatibility test
-- Spark 15.4.x-photon-scala2.12 for serverless compatibility test
+- Spark 17.3.x-cpu-ml-scala2.13 (ML runtime) for ETL tests
+- Spark 17.3.x-scala2.13 (standard runtime) for compatibility test
+- Spark 17.3.x-photon-scala2.13 for serverless compatibility test
 - Test catalog: `dev_integration_tests` (configurable)
 - Test schema: `dbxmetagen_tests` (configurable)
 - Test volume: `test_volume`

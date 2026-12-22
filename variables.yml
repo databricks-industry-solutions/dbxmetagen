@@ -188,7 +188,7 @@ variables:
     description: >-
       Service principal that jobs run as, for the ADVANCED pattern only: deploy as
       one identity but run jobs as a DIFFERENT service principal. By default the job
-      resources (resources/jobs/*.yml) do NOT reference this variable -- they omit
+      resources (resources/jobs/*/*.yml) do NOT reference this variable -- they omit
       run_as entirely, so DAB types the deploying identity automatically, a user OR a
       service principal. That omission is what lets an SP-deployed prod bundle work
       with zero run_as config: a hardcoded user_name: <sp-app-id> made it fail with
@@ -309,6 +309,14 @@ variables:
   budget_policy_id:
     description: "Serverless budget policy ID for cost attribution on serverless jobs. Empty (default) = no budget policy (accepted by the Jobs API at job level, unlike cluster policy_id). Set the ID from Settings > Compute > Serverless usage policies here (or via variable-overrides.json / --var / BUNDLE_VAR_budget_policy_id) to attribute serverless cost."
     default: ""
+  compute_mode:
+    description: >-
+      Which compute-specific job set to deploy: "serverless" (default) deploys
+      resources/jobs/serverless/, "classic" deploys resources/jobs/classic/ (ML-runtime
+      job clusters), "all" deploys both and lets users pick per run in the app.
+      resources/jobs/main/ always deploys. Read by resources/compute_mode.py (Python
+      for DABs); serverless-only workspaces must use "serverless".
+    default: serverless
   permission_groups:
     description: Comma-separated list of groups to grant read permissions to (e.g., "data_analysts,data_scientists"). Set to "none" to skip group permissions.
     default: "none"

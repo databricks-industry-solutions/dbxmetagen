@@ -135,7 +135,7 @@ as a service principal, deploy **as** that SP -- see
 in the README; set `alert_email` and `app_permissions` when you do. Setting a `run_as`
 override on its own does **not** change job identity. Only for the advanced "deploy
 as X, run jobs as a different SP Y" path do you add `run_as: ${var.run_as}` to the
-job(s) in `resources/jobs/*.yml` and set `run_as` to Y; the deployer must then hold
+job(s) in `resources/jobs/*/*.yml` and set `run_as` to Y; the deployer must then hold
 the *Service Principal: User* role on Y **before** deploying (workspace admins are not
 exempt; `scripts/grant_app_permissions.sh` grants it).
 

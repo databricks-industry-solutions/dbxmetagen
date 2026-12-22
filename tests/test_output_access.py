@@ -193,7 +193,10 @@ def test_kb_rebuild_skips_when_nothing_was_generated(job, tasks):
     import os
     import yaml
 
-    path = os.path.join(os.path.dirname(__file__), "..", "resources", "jobs", f"{job}.job.yml")
+    from pathlib import Path
+
+    jobs_dir = Path(__file__).resolve().parents[1] / "resources" / "jobs"
+    (path,) = jobs_dir.glob(f"*/{job}.job.yml")  # main/, classic/ or serverless/
     spec = next(iter(yaml.safe_load(open(path))["resources"]["jobs"].values()))
     by_key = {t["task_key"]: t for t in spec["tasks"]}
     for key in tasks:

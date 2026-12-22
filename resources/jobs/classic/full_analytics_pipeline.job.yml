@@ -1,0 +1,436 @@
+resources:
+  jobs:
+    full_analytics_pipeline_job:
+      name: "${var.app_name}${var.app_name_suffix}_full_analytics_pipeline"
+      # run_as: intentionally not set, so this job runs as the identity that deploys the
+      # bundle (a user or a service principal). To run it as a DIFFERENT service principal,
+      # uncomment the next line and set var.run_as to that SP in your overrides (see
+      # variables.yml for the role prerequisite).
+      # run_as: ${var.run_as}
+      budget_policy_id: ${var.budget_policy_id}
+
+      permissions:
+        - service_principal_name: ${resources.apps.dbxmetagen_app.service_principal_client_id}
+          level: CAN_MANAGE_RUN
+
+      email_notifications:
+        on_failure:
+          - ${var.alert_email}
+
+      parameters:
+        - name: catalog_name
+          default: ${var.catalog_name}
+        - name: schema_name
+          default: ${var.schema_name}
+        - name: similarity_threshold
+          default: "0.85"
+        - name: max_edges_per_node
+          default: "10"
+        - name: use_ann_similarity
+          default: "true"
+        - name: generate_comments
+          default: "true"
+        - name: cluster_min_k
+          default: "2"
+        - name: cluster_max_k
+          default: "15"
+        - name: cluster_node_types
+          default: "table"
+        - name: ontology_bundle
+          default: ${var.ontology_bundle}
+        - name: context_catalog_name
+          default: ""
+        - name: context_schema_name
+          default: ""
+        - name: domain_config_path
+          default: ""
+        - name: incremental
+          default: ${var.incremental}
+        - name: model
+          default: ${var.model}
+        - name: table_names
+          default: ""
+        - name: max_ai_candidates
+          default: ${var.max_ai_candidates}
+        - name: rule_score_min_for_ai
+          default: ${var.rule_score_min_for_ai}
+        - name: max_candidates_per_table_pair
+          default: ${var.max_candidates_per_table_pair}
+        - name: apply_ddl
+          default: "false"
+        - name: federation_mode
+          default: "false"
+        - name: metadata_companion_path
+          default: ""
+        - name: skip_ai_for_declared_fk
+          default: "false"
+        - name: sweep_stale_edges
+          default: "false"
+        - name: sweep_stale_entities
+          default: "false"
+        - name: sweep_stale_docs
+          default: "false"
+        - name: endpoint_name
+          default: ${var.vs_endpoint_name}
+
+      tasks:
+        - task_key: build_knowledge_base
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 14400
+          job_cluster_key: analytics_cluster
+          notebook_task:
+            notebook_path: ../../../notebooks/build_knowledge_base.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              table_names: "{{job.parameters.table_names}}"
+          libraries:
+            - whl: ../../../dist/*.whl
+
+        - task_key: build_column_kb
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 14400
+          job_cluster_key: analytics_cluster
+          notebook_task:
+            notebook_path: ../../../notebooks/build_column_kb.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              table_names: "{{job.parameters.table_names}}"
+          libraries:
+            - whl: ../../../dist/*.whl
+
+        - task_key: build_schema_kb
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 14400
+          depends_on:
+            - task_key: build_knowledge_base
+          job_cluster_key: analytics_cluster
+          notebook_task:
+            notebook_path: ../../../notebooks/build_schema_kb.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              generate_comments: "{{job.parameters.generate_comments}}"
+              table_names: "{{job.parameters.table_names}}"
+              incremental: "{{job.parameters.incremental}}"
+          libraries:
+            - whl: ../../../dist/*.whl
+
+        - task_key: extract_extended_metadata
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 14400
+          depends_on:
+            - task_key: build_knowledge_base
+          job_cluster_key: analytics_cluster
+          notebook_task:
+            notebook_path: ../../../notebooks/extract_extended_metadata.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              incremental: "{{job.parameters.incremental}}"
+              table_names: "{{job.parameters.table_names}}"
+              federation_mode: "{{job.parameters.federation_mode}}"
+              metadata_companion_path: "{{job.parameters.metadata_companion_path}}"
+          libraries:
+            - whl: ../../../dist/*.whl
+
+        - task_key: build_knowledge_graph
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 14400
+          depends_on:
+            - task_key: build_column_kb
+            - task_key: build_schema_kb
+            - task_key: extract_extended_metadata
+          job_cluster_key: analytics_cluster
+          notebook_task:
+            notebook_path: ../../../notebooks/build_knowledge_graph.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              table_names: "{{job.parameters.table_names}}"
+              sweep_stale_edges: "{{job.parameters.sweep_stale_edges}}"
+              incremental: "{{job.parameters.incremental}}"
+          libraries:
+            - whl: ../../../dist/*.whl
+
+        - task_key: generate_embeddings
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 14400
+          depends_on:
+            - task_key: build_knowledge_graph
+            - task_key: build_ontology
+          job_cluster_key: analytics_cluster
+          notebook_task:
+            notebook_path: ../../../notebooks/generate_embeddings.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              table_names: "{{job.parameters.table_names}}"
+          libraries:
+            - whl: ../../../dist/*.whl
+
+        - task_key: run_profiling
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 14400
+          depends_on:
+            - task_key: build_knowledge_base
+          job_cluster_key: analytics_cluster
+          notebook_task:
+            notebook_path: ../../../notebooks/run_profiling.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              incremental: "{{job.parameters.incremental}}"
+              table_names: "{{job.parameters.table_names}}"
+              federation_mode: "{{job.parameters.federation_mode}}"
+          libraries:
+            - whl: ../../../dist/*.whl
+
+        - task_key: build_ontology_vector_index
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 14400
+          depends_on:
+            - task_key: build_knowledge_base
+          job_cluster_key: analytics_cluster
+          notebook_task:
+            notebook_path: ../../../notebooks/build_ontology_vector_index.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              ontology_bundle: "{{job.parameters.ontology_bundle}}"
+              endpoint_name: "{{job.parameters.endpoint_name}}"
+              context_catalog_name: "{{job.parameters.context_catalog_name}}"
+              context_schema_name: "{{job.parameters.context_schema_name}}"
+          libraries:
+            - whl: ../../../dist/*.whl
+
+        - task_key: build_ontology
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 86400
+          depends_on:
+            - task_key: build_knowledge_base
+            - task_key: build_column_kb
+            - task_key: build_ontology_vector_index
+          job_cluster_key: analytics_cluster
+          notebook_task:
+            notebook_path: ../../../notebooks/build_ontology.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              ontology_bundle: "{{job.parameters.ontology_bundle}}"
+              domain_config_path: "{{job.parameters.domain_config_path}}"
+              incremental: "{{job.parameters.incremental}}"
+              model: "{{job.parameters.model}}"
+              table_names: "{{job.parameters.table_names}}"
+              apply_ddl: "{{job.parameters.apply_ddl}}"
+              endpoint_name: "{{job.parameters.endpoint_name}}"
+              federation_mode: "{{job.parameters.federation_mode}}"
+              sweep_stale_entities: "{{job.parameters.sweep_stale_entities}}"
+              context_catalog_name: "{{job.parameters.context_catalog_name}}"
+              context_schema_name: "{{job.parameters.context_schema_name}}"
+          libraries:
+            - whl: ../../../dist/*.whl
+
+        - task_key: build_similarity_edges
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 14400
+          depends_on:
+            - task_key: generate_embeddings
+          job_cluster_key: analytics_cluster
+          notebook_task:
+            notebook_path: ../../../notebooks/build_similarity_edges.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              similarity_threshold: "{{job.parameters.similarity_threshold}}"
+              max_edges_per_node: "{{job.parameters.max_edges_per_node}}"
+              use_ann_similarity: "{{job.parameters.use_ann_similarity}}"
+              sweep_stale_edges: "{{job.parameters.sweep_stale_edges}}"
+              table_names: "{{job.parameters.table_names}}"
+              incremental: "{{job.parameters.incremental}}"
+              endpoint_name: "{{job.parameters.endpoint_name}}"
+          libraries:
+            - whl: ../../../dist/*.whl
+
+        - task_key: cluster_analysis
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 14400
+          depends_on:
+            - task_key: generate_embeddings
+          job_cluster_key: analytics_cluster
+          notebook_task:
+            notebook_path: ../../../notebooks/cluster_analysis.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              min_k: "{{job.parameters.cluster_min_k}}"
+              max_k: "{{job.parameters.cluster_max_k}}"
+              node_types: "{{job.parameters.cluster_node_types}}"
+              table_names: "{{job.parameters.table_names}}"
+              incremental: "{{job.parameters.incremental}}"
+          libraries:
+            - whl: ../../../dist/*.whl
+
+        - task_key: compute_data_quality
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 14400
+          depends_on:
+            - task_key: run_profiling
+          job_cluster_key: analytics_cluster
+          notebook_task:
+            notebook_path: ../../../notebooks/compute_data_quality.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              table_names: "{{job.parameters.table_names}}"
+              incremental: "{{job.parameters.incremental}}"
+          libraries:
+            - whl: ../../../dist/*.whl
+
+        - task_key: validate_ontology
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 14400
+          depends_on:
+            - task_key: build_ontology
+          job_cluster_key: analytics_cluster
+          notebook_task:
+            notebook_path: ../../../notebooks/validate_ontology.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              table_names: "{{job.parameters.table_names}}"
+              ontology_bundle: "{{job.parameters.ontology_bundle}}"
+          libraries:
+            - whl: ../../../dist/*.whl
+
+        - task_key: predict_foreign_keys
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 86400
+          depends_on:
+            - task_key: build_similarity_edges
+          job_cluster_key: analytics_cluster
+          notebook_task:
+            notebook_path: ../../../notebooks/predict_foreign_keys.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              column_similarity_threshold: "0.75"
+              table_similarity_threshold: "0.7"
+              confidence_threshold: "0.7"
+              apply_ddl: "{{job.parameters.apply_ddl}}"
+              dry_run: "false"
+              incremental: "{{job.parameters.incremental}}"
+              max_ai_candidates: "{{job.parameters.max_ai_candidates}}"
+              rule_score_min_for_ai: "{{job.parameters.rule_score_min_for_ai}}"
+              max_candidates_per_table_pair: "{{job.parameters.max_candidates_per_table_pair}}"
+              same_schema_bonus: "0.10"
+              cross_schema_penalty: "-0.10"
+              sweep_stale_edges: "{{job.parameters.sweep_stale_edges}}"
+              table_names: "{{job.parameters.table_names}}"
+              federation_mode: "{{job.parameters.federation_mode}}"
+              skip_ai_for_declared_fk: "{{job.parameters.skip_ai_for_declared_fk}}"
+              ontology_bundle: "{{job.parameters.ontology_bundle}}"
+          libraries:
+            - whl: ../../../dist/*.whl
+
+        - task_key: refresh_ontology_edges
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 86400
+          depends_on:
+            - task_key: predict_foreign_keys
+            - task_key: build_ontology
+            # validate_ontology recomputes entity roles; bundle edges are role-gated,
+            # so edge re-emission must run after roles are finalized.
+            - task_key: validate_ontology
+          job_cluster_key: analytics_cluster
+          notebook_task:
+            notebook_path: ../../../notebooks/refresh_ontology_edges.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              ontology_bundle: "{{job.parameters.ontology_bundle}}"
+              model: "{{job.parameters.model}}"
+              table_names: "{{job.parameters.table_names}}"
+              sweep_stale_edges: "{{job.parameters.sweep_stale_edges}}"
+              sweep_stale_entities: "{{job.parameters.sweep_stale_entities}}"
+              incremental: "{{job.parameters.incremental}}"
+              context_catalog_name: "{{job.parameters.context_catalog_name}}"
+              context_schema_name: "{{job.parameters.context_schema_name}}"
+          libraries:
+            - whl: ../../../dist/*.whl
+
+        - task_key: final_analysis
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 14400
+          depends_on:
+            - task_key: refresh_ontology_edges
+            - task_key: cluster_analysis
+            - task_key: compute_data_quality
+            - task_key: validate_ontology
+          job_cluster_key: analytics_cluster
+          notebook_task:
+            notebook_path: ../../../notebooks/final_analysis.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+          libraries:
+            - whl: ../../../dist/*.whl
+
+        - task_key: build_community_summaries
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 86400
+          depends_on:
+            - task_key: final_analysis
+          job_cluster_key: analytics_cluster
+          notebook_task:
+            notebook_path: ../../../notebooks/build_community_summaries.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              model: "{{job.parameters.model}}"
+              table_names: "{{job.parameters.table_names}}"
+              incremental: "{{job.parameters.incremental}}"
+          libraries:
+            - whl: ../../../dist/*.whl
+
+        - task_key: build_vector_index
+          max_retries: 1
+          min_retry_interval_millis: 600000
+          timeout_seconds: 14400
+          depends_on:
+            - task_key: final_analysis
+            - task_key: build_community_summaries
+          job_cluster_key: analytics_cluster
+          notebook_task:
+            notebook_path: ../../../notebooks/build_vector_index.py
+            base_parameters:
+              catalog_name: "{{job.parameters.catalog_name}}"
+              schema_name: "{{job.parameters.schema_name}}"
+              endpoint_name: "{{job.parameters.endpoint_name}}"
+              sweep_stale_docs: "{{job.parameters.sweep_stale_docs}}"
+              table_names: "{{job.parameters.table_names}}"
+              incremental: "{{job.parameters.incremental}}"
+          libraries:
+            - whl: ../../../dist/*.whl
+
+      job_clusters:
+        - job_cluster_key: analytics_cluster
+          new_cluster: ${var.metadata_job_cluster}

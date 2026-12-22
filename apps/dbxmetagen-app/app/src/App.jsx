@@ -80,7 +80,7 @@ const MORE_NAV = {
   category: 'More',
   items: [
     { id: 'agent', label: 'Explore / Agent', desc: 'Chat, graph explorer, and semantic search' },
-    { id: 'genie', label: 'Build Genie Space', desc: 'Build natural-language SQL spaces' },
+    { id: 'genie', label: 'Build Genie Agent', desc: 'Build natural-language SQL agents' },
     { id: 'entities', label: 'Entity Browser', desc: 'Entity-first navigation with conformance view' },
     { id: 'ontologyBuilder', label: 'Build Ontology', desc: 'Visual entity, relationship, and property editor' },
     { id: 'syncops', label: 'Sync & Ops', desc: 'Rebuild graph/index, sync to Lakebase, set up MCP' },

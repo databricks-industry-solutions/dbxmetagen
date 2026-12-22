@@ -434,7 +434,7 @@ function HealthDetails({ health, onClose }) {
   return (
     <div className="card p-4 space-y-2 border-l-4 border-blue-400">
       <div className="flex items-center justify-between">
-        <span className="text-sm font-medium text-slate-700 dark:text-slate-300">Space Health: {evalScore}/{health.max}</span>
+        <span className="text-sm font-medium text-slate-700 dark:text-slate-300">Agent Health: {evalScore}/{health.max}</span>
         <button onClick={onClose} className="text-xs text-slate-400 hover:text-slate-600">Close</button>
       </div>
       {Object.entries(health.dimensions || {}).map(([key, dim]) => (
@@ -447,7 +447,7 @@ function HealthDetails({ health, onClose }) {
         </div>
       ))}
       <p className="text-xs text-slate-400 dark:text-slate-500 italic pt-1 border-t border-slate-100 dark:border-slate-700/50">
-        A tables-only space is perfectly fine if it answers your questions well — the
+        A tables-only agent is perfectly fine if it answers your questions well — the
         metric&nbsp;views dimension shows N/A here (excluded from the score, not counted against it).
         Metric views are generally recommended as a best practice (governed, reusable measures),
         not a requirement.
@@ -632,9 +632,9 @@ function DriftBanner({ spaceId, baseline, onPullRemote }) {
   return (
     <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-300 dark:border-amber-700 rounded-lg px-4 py-3 space-y-2">
       <div className="flex items-center gap-3 text-sm text-amber-800 dark:text-amber-300">
-        <span className="font-medium">This space was modified outside dbxmetagen.</span>
+        <span className="font-medium">This agent was modified outside dbxmetagen.</span>
         <button onClick={() => {
-            if (!window.confirm('Pull the remote version? This replaces your current (unsaved) edits in this editor with the live space from Databricks.')) return
+            if (!window.confirm('Pull the remote version? This replaces your current (unsaved) edits in this editor with the live agent from Databricks.')) return
             onPullRemote(liveSs); setDrift('clean')
           }}
           className="text-xs px-2.5 py-1 rounded border border-amber-400 text-amber-700 hover:bg-amber-100 dark:hover:bg-amber-800/30 transition-colors">
@@ -1106,7 +1106,7 @@ export default function GenieUpdater({ spaceId, onBack }) {
       if (!asNew && spaceId && loadedBaseline && !conflictWarning) {
         const liveNow = await fetchLiveSpace(spaceId)
         if (liveNow && !spacesEqual(liveNow, loadedBaseline)) {
-          setConflictWarning('This space was modified outside dbxmetagen since you loaded it. Review the remote changes below, then click Update again to overwrite them (or pull them in from the banner above first).')
+          setConflictWarning('This agent was modified outside dbxmetagen since you loaded it. Review the remote changes below, then click Update again to overwrite them (or pull them in from the banner above first).')
           setConflictDiff(summarizeSpaceDiff(loadedBaseline, liveNow))
           setDeploying(false)
           return
@@ -1158,7 +1158,7 @@ export default function GenieUpdater({ spaceId, onBack }) {
 
   if (loading) return (
     <div className="space-y-6">
-      <PageHeader title="Loading Space..." />
+      <PageHeader title="Loading Agent..." />
       <div className="flex items-center gap-2 text-sm text-slate-500">
         <span className="w-4 h-4 border-2 border-slate-400 border-t-transparent rounded-full animate-spin" />
         Fetching definition...
@@ -1168,8 +1168,8 @@ export default function GenieUpdater({ spaceId, onBack }) {
 
   return (
     <div className="space-y-4">
-      <PageHeader title="Edit Genie Space"
-        subtitle={`Space ID: ${spaceId}`}
+      <PageHeader title="Edit Genie Agent"
+        subtitle={`Agent ID: ${spaceId}`}
         badge={tracked ? 'Tracked' : 'Untracked'}
         actions={
           <div className="flex items-center gap-2">
@@ -1181,13 +1181,13 @@ export default function GenieUpdater({ spaceId, onBack }) {
             <button onClick={runAnalysis} disabled={analyzing || improving}
               className="text-xs px-3 py-1.5 rounded border border-violet-300 dark:border-violet-700 text-violet-600 dark:text-violet-400 hover:bg-violet-50 dark:hover:bg-violet-900/30 transition-colors disabled:opacity-50 flex items-center gap-1">
               {analyzing && <span className="w-3 h-3 border-2 border-violet-400 border-t-transparent rounded-full animate-spin" />}
-              {analyzing ? 'Analyzing...' : 'Analyze Space'}
+              {analyzing ? 'Analyzing...' : 'Analyze Agent'}
             </button>
             <button onClick={() => runImprove()} disabled={improving || analyzing}
               className="text-xs px-3 py-1.5 rounded border border-emerald-300 dark:border-emerald-700 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-900/30 transition-colors disabled:opacity-50 flex items-center gap-1"
               title={improveRound >= 3 ? 'Multiple rounds run -- consider manual edits for remaining issues' : undefined}>
               {improving && <span className="w-3 h-3 border-2 border-emerald-400 border-t-transparent rounded-full animate-spin" />}
-              {improving ? `Improving (${improveStage})...` : `Improve Space${improveRound > 0 ? ` (round ${improveRound + 1})` : ''}`}
+              {improving ? `Improving (${improveStage})...` : `Improve Agent${improveRound > 0 ? ` (round ${improveRound + 1})` : ''}`}
             </button>
             <button onClick={onBack} className="text-xs px-3 py-1.5 rounded border border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-300 hover:bg-dbx-oat dark:hover:bg-slate-700">Back to Builder</button>
           </div>
@@ -1223,10 +1223,10 @@ export default function GenieUpdater({ spaceId, onBack }) {
         if (!g?.plateaued) {
           return (
             <div className="card p-3 border-l-4 border-slate-300 dark:border-slate-600 text-xs text-slate-600 dark:text-slate-400">
-              dbxmetagen accelerates you to a solid starting space; it isn't a deep Genie optimizer.
+              dbxmetagen accelerates you to a solid starting agent; it isn't a deep Genie optimizer.
               For further tuning, see Genie best practices
               (<a href="https://docs.databricks.com/aws/en/genie/best-practices" target="_blank" rel="noopener noreferrer"
-                 className="text-indigo-600 dark:text-indigo-400 hover:underline">curate an effective Genie space</a>
+                 className="text-indigo-600 dark:text-indigo-400 hover:underline">curate an effective Genie Agent</a>
               {' '}&middot;{' '}
               <a href="https://docs.databricks.com/aws/en/genie/" target="_blank" rel="noopener noreferrer"
                  className="text-indigo-600 dark:text-indigo-400 hover:underline">Genie docs</a>)
@@ -1258,7 +1258,7 @@ export default function GenieUpdater({ spaceId, onBack }) {
                  className="text-indigo-600 dark:text-indigo-400 hover:underline">Genie workbench</a>
               {' '}(<a href="https://docs.databricks.com/aws/en/genie/best-practices" target="_blank" rel="noopener noreferrer"
                  className="text-indigo-600 dark:text-indigo-400 hover:underline">best practices</a>).
-              dbxmetagen gets you to a solid starting space; it isn't a deep Genie optimizer.
+              dbxmetagen gets you to a solid starting agent; it isn't a deep Genie optimizer.
             </p>
           </div>
         )
@@ -1315,7 +1315,7 @@ export default function GenieUpdater({ spaceId, onBack }) {
       </div>
 
       {/* Raw JSON (Phase 6: editable toggle) */}
-      <SectionHeader title="Raw Space JSON" count={null} defaultOpen={false} forceOpen={rawJsonEditing}
+      <SectionHeader title="Raw Agent JSON" count={null} defaultOpen={false} forceOpen={rawJsonEditing}
         actions={
           <label className="flex items-center gap-1.5 text-xs text-slate-500 cursor-pointer" onClick={e => e.stopPropagation()}>
             <input type="checkbox" checked={rawJsonEditing} onChange={e => { setRawJsonEditing(e.target.checked); if (e.target.checked) setRawJsonText(JSON.stringify(assemble(), null, 2)) }}
@@ -1544,11 +1544,11 @@ export default function GenieUpdater({ spaceId, onBack }) {
           <button onClick={() => deploy(false)} disabled={deploying || !title.trim()}
             className="px-5 py-2.5 bg-emerald-600 text-white text-sm font-medium rounded-lg hover:bg-emerald-700 disabled:opacity-50 transition-colors flex items-center gap-1.5">
             {deploying && <span className="w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin" />}
-            Update Space
+            Update Agent
           </button>
           <button onClick={() => deploy(true)} disabled={deploying || !title.trim()}
             className="px-5 py-2.5 bg-dbx-navy text-white text-sm font-medium rounded-lg hover:bg-slate-700 disabled:opacity-50 transition-colors">
-            Create as New Space
+            Create as New Agent
           </button>
           {rawJsonEditing && <span className="text-xs text-amber-600">Deploying from raw JSON</span>}
         </div>
@@ -1570,7 +1570,7 @@ export default function GenieUpdater({ spaceId, onBack }) {
         )}
         {deployResult && (
           <div className="bg-emerald-50 dark:bg-emerald-900/30 border border-emerald-200 dark:border-emerald-700 rounded-lg px-4 py-2.5 text-sm text-emerald-700 dark:text-emerald-300">
-            {deployResult.updated ? 'Space updated' : 'New space created'}! ID: <span className="font-mono">{deployResult.space_id}</span>
+            {deployResult.updated ? 'Agent updated' : 'New agent created'}! ID: <span className="font-mono">{deployResult.space_id}</span>
           </div>
         )}
         {deployResult && (() => {

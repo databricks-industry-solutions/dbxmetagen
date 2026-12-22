@@ -46,7 +46,7 @@ def _all_job_names():
     exact string the app's name-match fallback sees on a bare deploy."""
     app_name = _default_app_name()
     names = {}
-    for f in JOBS_DIR.glob("*.job.yml"):
+    for f in JOBS_DIR.rglob("*.job.yml"):
         doc = yaml.safe_load(f.read_text()) or {}
         for job in (doc.get("resources", {}).get("jobs") or {}).values():
             name = job.get("name", "")
@@ -175,6 +175,13 @@ def test_app_resource_count_under_cap():
     assert n <= 20, f"App declares {n} resources; the Databricks Apps cap is 20"
 
 
+def test_app_resource_names_within_api_limit():
+    """The Apps API rejects resource names outside 2-30 chars ('Name of app resources must
+    be between 2 and 30 characters'), failing the app and every job permission with it."""
+    long = [r["name"] for r in _app_block()["resources"] if not 2 <= len(r["name"]) <= 30]
+    assert not long, f"app resource names over 30 chars: {long}"
+
+
 def test_every_job_name_is_keyword_discoverable():
     """Every deployed job must be findable by the app's name-match fallback.
 
@@ -219,7 +226,7 @@ def test_run_as_is_omitted_everywhere():
     )
 
     with_job_run_as = []
-    for f in JOBS_DIR.glob("*.job.yml"):
+    for f in JOBS_DIR.rglob("*.job.yml"):
         doc = yaml.safe_load(f.read_text()) or {}
         for key, job in (doc.get("resources", {}).get("jobs") or {}).items():
             if "run_as" in (job or {}):
@@ -234,7 +241,7 @@ def test_job_failure_alerts_use_alert_email():
     """Job on_failure notifications go to ${var.alert_email} (defaults to the
     deploying user; override to a team address), not a hardcoded user."""
     wrong = []
-    for f in JOBS_DIR.glob("*.job.yml"):
+    for f in JOBS_DIR.rglob("*.job.yml"):
         doc = yaml.safe_load(f.read_text()) or {}
         for key, job in (doc.get("resources", {}).get("jobs") or {}).items():
             on_failure = (job.get("email_notifications") or {}).get("on_failure")
@@ -253,7 +260,7 @@ _ONTOLOGY_AWARE_NOTEBOOKS = (
 
 def test_ontology_bundle_forwarded_to_ontology_aware_tasks():
     missing = []
-    for f in sorted(JOBS_DIR.glob("*.yml")):
+    for f in sorted(JOBS_DIR.rglob("*.yml")):
         doc = yaml.safe_load(f.read_text()) or {}
         for jname, job in ((doc.get("resources") or {}).get("jobs") or {}).items():
             job_params = {p["name"] for p in job.get("parameters") or []}
@@ -270,7 +277,7 @@ def test_ontology_bundle_forwarded_to_ontology_aware_tasks():
 
 
 def test_fk_job_exposes_ontology_signal_params():
-    doc = yaml.safe_load((JOBS_DIR / "fk_prediction.job.yml").read_text())
+    doc = yaml.safe_load((JOBS_DIR / "main" / "fk_prediction.job.yml").read_text())
     job = doc["resources"]["jobs"]["fk_prediction_job"]
     names = {p["name"] for p in job["parameters"]}
     assert {"ontology_bundle", "use_ontology_signals", "ontology_match_bonus_weight",
@@ -286,7 +293,7 @@ def test_context_location_params_wired():
     forward them to every task that reads those inputs."""
     readers = ("build_ontology.py", "refresh_ontology_edges.py", "build_ontology_vector_index.py")
     missing = []
-    for f in sorted(JOBS_DIR.glob("*.yml")):
+    for f in sorted(JOBS_DIR.rglob("*.yml")):
         doc = yaml.safe_load(f.read_text()) or {}
         for jname, job in ((doc.get("resources") or {}).get("jobs") or {}).items():
             names = {p["name"] for p in job.get("parameters") or []}

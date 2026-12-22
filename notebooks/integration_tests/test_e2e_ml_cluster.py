@@ -1,6 +1,6 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # E2E Integration Test: ML Cluster (DBR 15.4)
+# MAGIC # E2E Integration Test: ML Cluster (DBR 17.3 LTS ML)
 # MAGIC
 # MAGIC Tests dbxmetagen end-to-end on ML runtime across all modes.
 
