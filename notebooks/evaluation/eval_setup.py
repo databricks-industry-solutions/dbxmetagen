@@ -5,9 +5,15 @@
 # MAGIC Creates 7 FHIR-aligned healthcare tables with known ground truth for
 # MAGIC evaluating dbxmetagen pipeline outputs (comments, PI, domain, ontology, FK).
 # MAGIC
-# MAGIC **After running this notebook**, run the dbxmetagen pipelines:
-# MAGIC 1. Metadata generation with `table_names = {catalog}.{schema}.*` for modes: comment, pi, domain
-# MAGIC 2. Full analytics pipeline with `ontology_bundle = fhir_r4` and `table_names = {catalog}.{schema}.*`
+# MAGIC **After running this notebook**, run the dbxmetagen pipelines on the 7 data tables
+# MAGIC (`patients`, `providers`, `encounters`, `diagnosis`, `medications`, `lab_results`,
+# MAGIC `insurance_claims`), listed explicitly -- the summary cell prints the exact `table_names` value:
+# MAGIC 1. Metadata generation for modes: comment, pi, domain
+# MAGIC 2. Full analytics pipeline with `ontology_bundle = fhir_r4`
+# MAGIC
+# MAGIC Do not use `{catalog}.{schema}.*`: the wildcard also matches the `eval_expected_*` answer
+# MAGIC tables this notebook writes to the same schema, which wastes LLM calls and puts generated
+# MAGIC comments/tags on the answer tables.
 # MAGIC
 # MAGIC Then run `eval_compare.py` to score the results.
 # COMMAND ----------
@@ -26,6 +32,7 @@ assert schema_name, "schema_name is required"
 
 fq = lambda t: f"{catalog_name}.{schema_name}.{t}"
 
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS `{catalog_name}`.`{schema_name}`")
 print(f"Target: {catalog_name}.{schema_name}")
 
 # COMMAND ----------
@@ -202,7 +209,14 @@ print("-" * 50)
 for name, count, cols in summary:
     print(f"{name:<35} {count:>6} {cols:>6}")
 print(f"\nExpected results tables written to {catalog_name}.{schema_name}")
-print("\nNext steps:")
-print(f"  1. Run metagen with table_names='{catalog_name}.{schema_name}.*' for modes: comment, pi, domain")
-print(f"  2. Run full analytics pipeline with ontology_bundle='fhir_r4' and table_names='{catalog_name}.{schema_name}.*'")
-print(f"  3. Run eval_compare notebook")
+eval_table_names = ",".join(fq(t) for t in EVAL_TABLE_NAMES)
+print("\nNext steps (use this exact table_names value for steps 1 and 2):")
+print(f"  table_names='{eval_table_names}'")
+print("  1. Run metagen for modes: comment, pi, domain")
+print("  2. Run full analytics pipeline with ontology_bundle='fhir_r4'")
+print("  3. Run eval_compare notebook")
+print(
+    f"\nDo not use table_names='{catalog_name}.{schema_name}.*': the wildcard also matches the "
+    "eval_expected_* answer tables written to the same schema, which wastes LLM calls and puts "
+    "generated comments/tags on the answer tables."
+)

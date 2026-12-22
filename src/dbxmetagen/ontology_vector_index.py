@@ -38,7 +38,7 @@ class OntologyVectorIndexConfig:
     index_suffix: str = "ontology_vs_index"
     documents_table: str = "ontology_chunks"
     embedding_model: str = "databricks-gte-large-en"
-    index_ready_timeout_s: int = 900
+    index_ready_timeout_s: int = 2100
     index_ready_initial_delay_s: int = 30
     sync_max_attempts: int = 5
     sync_initial_delay_s: int = 30

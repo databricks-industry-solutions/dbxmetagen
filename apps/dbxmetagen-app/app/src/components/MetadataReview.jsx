@@ -161,6 +161,12 @@ const LEGACY_ROLE_MAP = {
   'text_freeform': 'label',
 }
 
+// The log endpoint returns the newest N rows (ORDER BY _created_at DESC LIMIT N).
+const LOG_LIMIT = 100
+
+// Shared text-input style (Review Editor fields + the Generation Log table filter).
+const inp = 'w-full border border-slate-200 dark:border-dbx-navy-400/40 rounded-lg px-2.5 py-1.5 text-sm bg-white dark:bg-dbx-navy/60 focus:outline-none focus:ring-2 focus:ring-dbx-teal/30 focus:border-dbx-teal transition-all'
+
 function ReviewEditor() {
   // kbOnly: the Pick Tables list must offer only tables that already have
   // generated metadata in the knowledge base. information_schema lists every
@@ -790,7 +796,6 @@ function ReviewEditor() {
   const chip = 'px-3 py-1.5 rounded-lg text-xs font-medium border cursor-pointer select-none transition-all duration-200'
   const chipOn = 'bg-dbx-lava text-white border-dbx-lava shadow-sm'
   const chipOff = 'bg-white dark:bg-dbx-navy/50 text-slate-600 dark:text-slate-300 border-dbx-oat-dark dark:border-dbx-navy-400/30 hover:border-dbx-navy-400 dark:hover:border-dbx-navy-400 hover:shadow-sm'
-  const inp = 'w-full border border-slate-200 dark:border-dbx-navy-400/40 rounded-lg px-2.5 py-1.5 text-sm bg-white dark:bg-dbx-navy/60 focus:outline-none focus:ring-2 focus:ring-dbx-teal/30 focus:border-dbx-teal transition-all'
 
   const classLabel = (val) => {
     const v = (val ?? '').trim().toLowerCase()
@@ -1108,9 +1113,11 @@ function ReviewEditor() {
           These work on dbxmetagen's review data (not Unity Catalog) and cover every metadata
           type, so they live here rather than under Export & Apply's type selection. */}
       {(
-        <div className="card p-4 space-y-2">
+        <details className="card">
+          {/* Same collapsible pattern/styles as CoveragePanel ("Catalog coverage & review status"). */}
+          <summary className="px-5 py-3 cursor-pointer text-sm font-semibold text-slate-700 dark:text-slate-200 select-none">Offline review (spreadsheet)</summary>
+          <div className="px-5 pb-5 space-y-2">
           <div>
-            <h3 className="text-sm font-semibold text-slate-700 dark:text-slate-200">Offline review (spreadsheet)</h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Export the review data for the loaded tables (descriptions, domains and sensitivity classifications) to edit outside the app, then import it back.
               Importing updates the review data only. Use <strong>Generate &amp; Apply DDL</strong> to write the changes to Unity Catalog.
@@ -1171,7 +1178,8 @@ function ReviewEditor() {
                 <span className="text-slate-500 dark:text-slate-400"> Not yet in Unity Catalog: use <button onClick={() => scrollToRef(exportApplyRef)} className="underline hover:text-dbx-teal">Generate &amp; Apply DDL</button> to write them.</span>
               </p>
             : <p className="text-sm text-red-600">Import failed: {errMsg(importResult.detail)}</p>)}
-        </div>
+          </div>
+        </details>
       )}
 
       {/* Result Filters */}
@@ -2472,8 +2480,9 @@ export default function MetadataReview({ onNavigate, pipelineStats }) {
       if (filterExtra) params.set('column_name', filterExtra)
     } else if (key === 'schemas' && filterExtra) {
       params.set('schema_name', filterExtra)
-    } else if (key === 'log' && filterTable) {
-      params.set('table_name', filterTable)
+    } else if (key === 'log') {
+      params.set('limit', String(LOG_LIMIT))
+      if (filterTable) params.set('table_name', filterTable)
     }
     const q = params.toString()
     return q ? `${base}?${q}` : base
@@ -2616,12 +2625,16 @@ export default function MetadataReview({ onNavigate, pipelineStats }) {
             <input value={filterExtra} onChange={e => setFilterExtra(e.target.value)} placeholder="Filter by schema name..."
               className="border border-slate-300 rounded-lg px-3 py-1.5 text-sm w-48 focus:ring-2 focus:ring-orange-500" aria-label="Filter by schema name" />
           )}
-          {(tab === 'kb' || tab === 'log') && (
+          {tab === 'log' && (
+            <input value={filterTable} onChange={e => setFilterTable(e.target.value)}
+              placeholder="Search tables..." className={inp + ' !w-56 !py-1.5 !text-xs'} aria-label="Filter generation log by table name" />
+          )}
+          {tab === 'kb' && (
             <>
               <input value={filterTable} onChange={e => setFilterTable(e.target.value)} placeholder="Filter by table name..."
                 className="border border-slate-300 rounded-lg px-3 py-1.5 text-sm w-48 focus:ring-2 focus:ring-orange-500" aria-label="Filter by table name" />
-              {tab === 'kb' && <input value={filterExtra} onChange={e => setFilterExtra(e.target.value)} placeholder="Schema name (exact)"
-                className="border border-slate-300 rounded-lg px-3 py-1.5 text-sm w-40 focus:ring-2 focus:ring-orange-500" aria-label="Filter by schema name" />}
+              <input value={filterExtra} onChange={e => setFilterExtra(e.target.value)} placeholder="Schema name (exact)"
+                className="border border-slate-300 rounded-lg px-3 py-1.5 text-sm w-40 focus:ring-2 focus:ring-orange-500" aria-label="Filter by schema name" />
             </>
           )}
           {tab === 'columns' && (
@@ -2632,14 +2645,21 @@ export default function MetadataReview({ onNavigate, pipelineStats }) {
                 className="border border-slate-300 rounded-lg px-3 py-1.5 text-sm w-48 focus:ring-2 focus:ring-orange-500" aria-label="Filter by column name" />
             </>
           )}
-          <button onClick={() => load(tab)} className="px-4 py-1.5 bg-dbx-oat text-slate-700 rounded-lg text-sm font-medium hover:bg-dbx-oat-dark">Search</button>
+          <button onClick={() => load(tab)} className="btn-primary btn-sm !py-[5px]">Search</button>
+          {tab === 'log' && !loading && (
+            <span className="text-[11px] text-slate-400 dark:text-slate-500">
+              {data.length >= LOG_LIMIT ? `Showing the latest ${LOG_LIMIT} log entries` : `Showing ${data.length} log entr${data.length === 1 ? 'y' : 'ies'}`}
+            </span>
+          )}
           {isEditable && modifiedCount > 0 && (
             <button onClick={handleUpdate} disabled={saving}
               className="px-4 py-1.5 bg-dbx-lava text-white rounded-lg text-sm font-medium hover:bg-red-700 shadow-sm disabled:opacity-50">Save changes ({modifiedCount})</button>
           )}
         </>}
       </div>
-      {tab === 'editor' ? <ReviewEditor /> :
+      {/* Kept mounted (hidden) on other tabs so loaded tables, edits and an in-flight apply survive tab switches. */}
+      <div hidden={tab !== 'editor'}><ReviewEditor /></div>
+      {tab === 'editor' ? null :
        tab === 'fk_apply' ? <FKApplyPanel /> :
        tab === 'entity_tags' ? <EntityTagsPanel /> : (
         <div className="bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-600 p-4 shadow-sm">

@@ -47,7 +47,10 @@ sync:
     - .uat/**
 
 include:
-  - resources/jobs/*.yml
+  # Only main/ is included as YAML. resources/jobs/classic/ and resources/jobs/serverless/
+  # (twin jobs that differ only in compute) are loaded by the Python section below,
+  # according to var.compute_mode (serverless | classic | all; default serverless).
+  - resources/jobs/main/*.yml
   - resources/apps/*.yml
   #- resources/dashboards.yml
   # Test / eval / fixture-builder jobs live in resources/tests/ and are
@@ -60,6 +63,16 @@ include:
   - variables.yml
   - variables.advanced.yml
   - resources/app_variables.yml
+
+# Python for DABs (resources/compute_mode.py) picks the compute-specific job set. Needs
+# databricks-bundles + pyyaml in .venv: `uv sync --only-group bundle --inexact` (deploy
+# only) or plain `uv sync` (dev; the dev group includes the bundle group).
+python:
+  venv_path: .venv
+  resources:
+    - "resources.compute_mode:load_compute_jobs"
+  mutators:
+    - "resources.compute_mode:drop_unloaded_job_bindings"
 
 artifacts:
   default:
@@ -123,7 +136,7 @@ targets:
       # "Source code path must be a valid workspace path".
       root_path: ${var.current_working_directory}
     # No run_as anywhere -- not at the target level, and not on the jobs
-    # (resources/jobs/*.yml). A target run_as would apply to EVERY resource, and DAB
+    # (resources/jobs/*/*.yml). A target run_as would apply to EVERY resource, and DAB
     # rejects an app whose run_as differs from the deploying identity ("apps do not
     # support a setting a run_as user that is different from the owner"). Omitting
     # run_as on the jobs too lets DAB type the deploying identity automatically --

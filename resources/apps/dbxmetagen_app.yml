@@ -33,6 +33,11 @@ resources:
             value: "${var.model}"
           - name: NODE_TYPE
             value: "${var.node_type}"
+          # COMPUTE_MODE: which twin job set was deployed (serverless | classic | all). The UI
+          # shows the per-run serverless toggle only for "all"; otherwise the mode decides.
+          # Job IDs for the set that was not deployed are stripped by resources/compute_mode.py.
+          - name: COMPUTE_MODE
+            value: "${var.compute_mode}"
           - name: METADATA_GENERATOR_JOB_ID
             value_from: metadata_generator_job
           - name: METADATA_PARALLEL_MODES_JOB_ID
@@ -45,6 +50,8 @@ resources:
             value_from: fk_prediction_job
           - name: SYNC_GRAPH_LAKEBASE_JOB_ID
             value_from: sync_graph_lakebase_job
+          - name: SYNC_GRAPH_LAKEBASE_SERVERLESS_JOB_ID
+            value_from: sync_graph_serverless_job
           - name: PROFILING_JOB_ID
             value_from: profiling_job
           - name: METADATA_KB_BUILD_JOB_ID
@@ -174,6 +181,10 @@ resources:
         - name: sync_graph_lakebase_job
           job:
             id: ${resources.jobs.sync_graph_lakebase_job.id}
+            permission: CAN_MANAGE_RUN
+        - name: sync_graph_serverless_job
+          job:
+            id: ${resources.jobs.sync_graph_lakebase_serverless_job.id}
             permission: CAN_MANAGE_RUN
         - name: profiling_job
           job:

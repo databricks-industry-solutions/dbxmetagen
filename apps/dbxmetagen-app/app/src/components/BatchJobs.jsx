@@ -81,6 +81,10 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
   // Semantic Layer's foundation gate, not here.)
   const [genMenuOpen, setGenMenuOpen] = useState(false)
   const [skipKbEnrich, setSkipKbEnrich] = useState(false)
+  // Deployed twin job set (/api/config compute_mode). Only 'all' has both, so only then
+  // is the per-run serverless toggle shown; otherwise the mode fixes use_serverless.
+  // null until /api/config answers, so the toggle doesn't flash on load in single-mode deploys.
+  const [computeMode, setComputeMode] = useState(null)
   const genMenuRef = useRef(null)
   const [importStatus, setImportStatus] = useState(null)
   const [availableModels, setAvailableModels] = useState(['databricks-claude-sonnet-5-5', 'databricks-claude-sonnet-4-6', 'databricks-gpt-oss-120b'])
@@ -232,6 +236,7 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
     // Job list + run history are loaded/polled by useJobRunner.
     cachedFetchObj('/api/config', {}, TTL.CONFIG).then(({ data: cfg, error: cfgErr }) => {
       if (cfgErr) setError(prev => prev ? `${prev} | Config: ${cfgErr}` : `Config load failed: ${cfgErr}`)
+      setComputeMode(cfg?.compute_mode || 'all')  // config failed -> old behavior (toggle shown)
       if (cfg) {
         setCatalogName(cfg.catalog_name || '')
         setSchemaName(cfg.schema_name || '')
@@ -243,6 +248,10 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
           use_customer_context: cfg.use_customer_context ?? prev.use_customer_context,
           include_lineage: cfg.include_lineage ?? prev.include_lineage,
           include_existing_table_comment: cfg.include_existing_table_comment ?? prev.include_existing_table_comment,
+          ...(cfg.compute_mode && cfg.compute_mode !== 'all' ? {
+            use_serverless: cfg.compute_mode !== 'classic',
+            build_kb_after: cfg.compute_mode !== 'classic' ? true : prev.build_kb_after,
+          } : {}),
         }))
         setApplyDdl(cfg.apply_ddl ?? false)
         setFederationMode(cfg.federation_mode ?? false)
@@ -729,10 +738,12 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
                       onChange={e => setSetting('build_kb_after', e.target.checked)} />
                     Build knowledge base after
                   </label>
+                  {computeMode === 'all' && (
                   <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer" title="Run on serverless Databricks compute (faster startup, no cluster to configure)">
                     <input type="checkbox" checked={settings.use_serverless} onChange={e => setSetting('use_serverless', e.target.checked)} />
                     Use serverless
                   </label>
+                  )}
                 </div>
               </div>
             </details>}

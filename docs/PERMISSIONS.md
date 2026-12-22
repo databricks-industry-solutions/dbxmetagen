@@ -13,7 +13,7 @@ dbxmetagen uses two separate identities at runtime: the **app service principal*
 
 The app SPN is a **read-heavy** identity -- it needs `SELECT` to browse and `MODIFY` / `CREATE TABLE` only because the UI writes to control tables (metric view definitions, agent state, semantic layer questions). The deployer identity is a **write-heavy** identity that creates and modifies tables in the target catalog during job runs.
 
-Jobs **omit** `run_as` entirely -- it is set neither per job (`resources/jobs/*.yml`) nor at the target level (`databricks.yml`). A target-level `run_as` would also apply to the app, and DAB rejects an app whose `run_as` differs from the deploying identity. With `run_as` omitted, DAB types the **deploying identity** automatically -- correctly whether you deploy as a user *or* a service principal. (This is deliberate: a static `user_name` default broke SP deploys with `cannot be set as run_as`, and an empty `{}` fails with `run_as object must have user_name or service_principal_name fields filled` -- only omission auto-types both.)
+Jobs **omit** `run_as` entirely -- it is set neither per job (`resources/jobs/*/*.yml`) nor at the target level (`databricks.yml`). A target-level `run_as` would also apply to the app, and DAB rejects an app whose `run_as` differs from the deploying identity. With `run_as` omitted, DAB types the **deploying identity** automatically -- correctly whether you deploy as a user *or* a service principal. (This is deliberate: a static `user_name` default broke SP deploys with `cannot be set as run_as`, and an empty `{}` fails with `run_as object must have user_name or service_principal_name fields filled` -- only omission auto-types both.)
 
 **To run jobs as a service principal, there are two ways:**
 

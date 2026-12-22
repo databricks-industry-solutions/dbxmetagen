@@ -71,6 +71,7 @@ class TestDetermineSamplingRatio:
 
 from dbxmetagen.processing import (
     _batch_column_comment_ddl,
+    _create_column_comment_ddl_func,
     extract_concise_error,
 )
 
@@ -1057,6 +1058,14 @@ class TestBatchColumnCommentDdl:
     def test_double_quotes_sanitized_in_comment(self):
         sql = _batch_column_comment_ddl("t", [("c", 'say "hi"')])
         assert 'COMMENT "say \'hi\'"' in sql
+
+
+class TestColumnCommentDdlServerless:
+    def test_serverless_client_version_uses_comment_on_column(self, monkeypatch):
+        """Serverless reports a non-numeric runtime ("client.X.Y"); it must get DBR 16+ syntax."""
+        monkeypatch.setenv("DATABRICKS_RUNTIME_VERSION", "client.4.10")
+        ddl = _create_column_comment_ddl_func()("cat.sch.t", "email", "Email address")
+        assert ddl == 'COMMENT ON COLUMN cat.sch.t.`email` IS "Email address";'
 
 
 # ---------------------------------------------------------------------------

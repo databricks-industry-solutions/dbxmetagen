@@ -47,7 +47,7 @@ function DoorCard({ accent, eyebrow, title, description, bullets, cta, onClick }
 const SECONDARY = [
   { id: 'metadata', label: 'Review & apply', desc: 'Edit and apply generated metadata' },
   { id: 'agent', label: 'Explore / Agent', desc: 'Ask questions, browse the graph' },
-  { id: 'genie', label: 'Build Genie space', desc: 'Natural-language SQL over your data' },
+  { id: 'genie', label: 'Build Genie Agent', desc: 'Natural-language SQL over your data' },
 ]
 
 // Mirror of App.jsx SIMPLIFIED_TABS: destinations that still exist in simplified view.

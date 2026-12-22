@@ -135,7 +135,7 @@ resources:
       job_clusters:
         - job_cluster_key: test_cluster
           new_cluster:
-            spark_version: 15.4.x-cpu-ml-scala2.12
+            spark_version: 17.3.x-cpu-ml-scala2.13
             node_type_id: ${var.node_type}
             num_workers: 0
             data_security_mode: SINGLE_USER

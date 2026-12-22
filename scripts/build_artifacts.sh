@@ -7,7 +7,7 @@
 #
 # It produces:
 #   1. dist/dbxmetagen-<ver>.whl                     -- consumed by JOBS via
-#      `libraries: - whl: ../../dist/*.whl` in resources/jobs/*.yml
+#      `libraries: - whl: ../../../dist/*.whl` in resources/jobs/*/*.yml
 #   2. apps/dbxmetagen-app/app/dbxmetagen-<ver>.whl  -- consumed by the APP,
 #      pinned as the last line of the app's generated requirements.txt
 #

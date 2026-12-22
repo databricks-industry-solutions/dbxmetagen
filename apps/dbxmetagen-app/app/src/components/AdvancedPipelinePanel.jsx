@@ -24,7 +24,8 @@ const BUNDLE_LS_KEY = 'dbxmetagen_ontologyBundle'
  *   runningAction             - from useJobRunner (this panel uses actionKey 'pipeline')
  *   runHistory                - from useJobRunner; used to detect run completion
  *   pipelineStats             - foundation stats (for the "core metadata present" hint)
- *   useServerless, onServerlessChange - lifted serverless toggle (shared with core gen)
+ *   useServerless, onServerlessChange - lifted serverless toggle (state kept in SemanticLayer;
+ *     shown and honored only when compute_mode is 'all')
  *   onCompleted()             - fired once when the started pipeline run reaches a
  *                               terminal SUCCESS state (used to refresh the gate)
  *   variant                   - 'gate' (compact, default) | 'full'
@@ -104,8 +105,14 @@ export default function AdvancedPipelinePanel({
       .finally(() => setBundlesLoading(false))
   }, [])
 
+  // Deployed twin job set; the toggle only exists when both pipelines were deployed ('all').
+  // null until /api/config answers, so the toggle doesn't flash on load in single-mode deploys.
+  const [computeMode, setComputeMode] = useState(null)
+  const serverless = computeMode === 'all' ? useServerless : computeMode !== 'classic'
+
   useEffect(() => {
     cachedFetchObj('/api/config', {}, TTL.CONFIG).then(({ data: cfg }) => {
+      setComputeMode(cfg?.compute_mode || 'all')  // config failed -> old behavior (toggle shown)
       if (!cfg) return
       setConfig(prev => ({
         model: cfg.model ?? prev.model,
@@ -189,7 +196,7 @@ export default function AdvancedPipelinePanel({
         ...(entityTagKey !== 'entity_type' ? { entity_tag_key: entityTagKey } : {}),
       },
     }
-    const suffix = useServerless ? '_full_analytics_pipeline_serverless' : '_full_analytics_pipeline'
+    const suffix = serverless ? '_full_analytics_pipeline_serverless' : '_full_analytics_pipeline'
     const newRun = await runJob(suffix, params, 'pipeline')
     if (newRun?.run_id) {
       startedRunIdRef.current = newRun.run_id
@@ -321,11 +328,13 @@ export default function AdvancedPipelinePanel({
           className="btn-primary btn-md">
           {isRunning ? 'Running…' : (tableCount > 0 ? `Run pipeline (${tableCount} table${tableCount === 1 ? '' : 's'})` : 'Run analytics pipeline')}
         </button>
+        {computeMode === 'all' && (<>
         <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
           <input type="checkbox" checked={useServerless} onChange={e => onServerlessChange?.(e.target.checked)} />
           Serverless compute
         </label>
         <InfoTip text="Run the pipeline on serverless compute instead of classic ML clusters. Faster cold-start, no cluster management." />
+        </>)}
       </div>
       {(runError || runFailure) && (
         <div className="text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-900/20 rounded-md px-3 py-2">

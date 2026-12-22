@@ -97,13 +97,14 @@ git clone https://github.com/databricks-industry-solutions/dbxmetagen
 cd dbxmetagen
 mkdir -p .databricks/bundle/dev          # match your deploy target (-t)
 cp variable-overrides.example.json .databricks/bundle/dev/variable-overrides.json
-# then edit that file: set catalog_name, schema_name, warehouse_id
+# then edit that file: set catalog_name, schema_name, warehouse_id (and compute_mode if not serverless)
 ```
 
 The workspace host comes from your CLI profile, not this file.
 
 - **Where to find these values:** `catalog_name` / `schema_name` — the Unity Catalog catalog you want to document and the (new or existing) schema for the output tables; the schema is created if it doesn't exist. `warehouse_id` — **SQL Warehouses → your warehouse → Connection details** (or the last path segment of the warehouse's URL). Your **model endpoint** (the `databricks-claude-sonnet-5-5` default, or an override such as `databricks-claude-sonnet-4-6`) must exist under **Serving** as a Foundation Model or provisioned-throughput endpoint — availability is region-dependent, so confirm it before deploying.
 - **Deploying from the workspace UI ([Path C](#path-c--workspace-ui-no-local-machine))?** You don't create this file by hand — the **⋮ → Configure variable overrides** editor writes the same file for you inside your Git Folder. Follow Path C instead.
+- **`compute_mode`** (optional, default `serverless`): which compute-specific job set to deploy. See [Compute mode](#compute-mode-serverless-classic-or-both) below.
 - **Prefer flags?** Pass `--var "catalog_name=...,schema_name=...,warehouse_id=..."` or `BUNDLE_VAR_*` env vars instead of the file.
 - **Reference files:** `variable-overrides.example.json` (basic, copied above) and `variable-overrides.advanced.example.json` (adds `run_as` SP, OBO scopes, app permissions, cluster policy, Lakebase) are copy-ready. `variables.yml` / `variables.advanced.yml` / `resources/app_variables.yml` **declare** every overridable variable; `example.env` is an annotated human reference (no tool reads it, so you never edit it in place).
 
@@ -116,14 +117,34 @@ The default job-cluster `node_type` is `i3.2xlarge` (an **AWS** type). On anothe
 - **Azure:** `Standard_D8s_v3`
 - **GCP:** `n2-highmem-8`
 
+The node type only matters for classic jobs, which are not deployed by default (see compute mode below).
+
+### Compute mode: serverless, classic, or both
+
+Metadata generation, the analytics pipeline and the Lakebase sync each come as classic jobs (7, on ML-runtime job clusters) and serverless jobs (5; the serverless metadata jobs always build the knowledge base, so they cover the classic "+KB build" variants too). The `compute_mode` variable picks which set deploys; the 14 jobs in `resources/jobs/main/` always deploy:
+
+| `compute_mode` | Deploys | App |
+|---|---|---|
+| `serverless` (default) | `resources/jobs/serverless/` | runs everything on serverless; no compute toggle |
+| `classic` | `resources/jobs/classic/` | runs everything on classic clusters; no compute toggle |
+| `all` | both folders | shows the "Use serverless" toggle per run |
+
+Set it like any other variable, e.g. `"compute_mode": "classic"` in `variable-overrides.json` or `--var compute_mode=all`. Serverless-only workspaces must use `serverless`. Serverless gives up little for most estates; classic adds distributed graph clustering (MLlib, no 200,000-node cap) and Excel review/DDL output, which serverless does not support.
+
+The selection runs in [Python for DABs](https://docs.databricks.com/aws/en/dev-tools/bundles/python/) (`resources/compute_mode.py`), so the CLI needs `databricks-bundles` in the repo's `.venv`. Create it once before the first deploy:
+
+```bash
+uv sync --only-group bundle --inexact   # deploy-only; developers can run plain `uv sync`
+```
+
 ### Step 3 — Deploy (pick one path)
 
-All three paths are **equivalent, fully-supported peers**: the same bundle, the same `artifacts.build` wheel hook, the same **25 jobs + app**. Pick the one that matches your environment. Anything that applies *after* the deploy — starting the app, grants, OBO — is in [After deploy](#after-deploy) and is the same for all paths.
+All three paths are **equivalent, fully-supported peers**: the same bundle, the same `artifacts.build` wheel hook, the same jobs (19 with the default `compute_mode`, 21 classic, 26 all) + app. Pick the one that matches your environment. Anything that applies *after* the deploy — starting the app, grants, OBO — is in [After deploy](#after-deploy) and is the same for all paths.
 
 #### Path A — CLI (recommended)
 
 ```bash
-databricks bundle deploy -t dev -p <your-profile>                # build wheel + register all 25 jobs & the app
+databricks bundle deploy -t dev -p <your-profile>                # build wheel + register the jobs & the app
 databricks bundle run    -t dev -p <your-profile> dbxmetagen_app # deploy app source + start the app
 ```
 

@@ -427,6 +427,9 @@ SCHEMA = os.environ.get("SCHEMA_NAME", "metadata_results")
 # per-request certified_policy param cannot loosen. See _filter_stmts_by_policy.
 from dbxmetagen.certification import normalize_policy as _normalize_cert_policy
 _DEPLOY_CERT_POLICY = _normalize_cert_policy(os.environ.get("CERTIFIED_APPLY_POLICY", "warn"))
+_COMPUTE_MODE = os.environ.get("COMPUTE_MODE", "all").strip().lower()
+if _COMPUTE_MODE not in ("serverless", "classic", "all"):
+    _COMPUTE_MODE = "all"
 
 # Governed UC-Domains tag publishing (UCG-3/4). Opt-in, default-off; the key stays blank until
 # verified in a Domains-enabled workspace. Publishing no-ops unless BOTH are set. See governed_tags.py.
@@ -1108,6 +1111,9 @@ def get_config():
         "enable_context_vector_index": _ENABLE_CONTEXT_VS,
         "enable_uc_pages": _ENABLE_UC_PAGES,
         "max_upload_mb": _MAX_UPLOAD_MB,
+        # Which twin job set the bundle deployed (var.compute_mode). Unset (pre-split deploys,
+        # local dev) = "all", i.e. the old behavior: both sets exist and the UI shows the toggle.
+        "compute_mode": _COMPUTE_MODE,
         "version": pkg_version,
     }
 
@@ -1153,7 +1159,7 @@ def auth_check():
         result["message"] = "OBO is disabled; all operations use the app service principal."
 
     try:
-        execute_sql(f"USE out_catalog() `{out_catalog()}`")
+        execute_sql(f"USE CATALOG `{out_catalog()}`")
         result["has_catalog_access"] = True
     except Exception as e:
         result["catalog_error"] = str(getattr(e, "detail", e))
@@ -1482,6 +1488,7 @@ _JOB_ENV_MAP = {
     "full_analytics_pipeline_serverless": "FULL_ANALYTICS_PIPELINE_SERVERLESS_JOB_ID",
     "fk_prediction": "FK_PREDICTION_JOB_ID",
     "sync_graph_lakebase": "SYNC_GRAPH_LAKEBASE_JOB_ID",
+    "sync_graph_lakebase_serverless": "SYNC_GRAPH_LAKEBASE_SERVERLESS_JOB_ID",
     "ontology_prediction": "ONTOLOGY_PREDICTION_JOB_ID",
     "knowledge_base_builder": "KNOWLEDGE_BASE_BUILDER_JOB_ID",
     "profiling": "PROFILING_JOB_ID",
@@ -14108,7 +14115,7 @@ def genie_create(req: GenieCreateRequest):
                 break
             break
     logger.error("Genie create/update failed: %s", last_err)
-    detail = f"Failed to create/update Genie space: {last_err}"
+    detail = f"Failed to create/update Genie Agent: {last_err}"
     if deploy_warnings:
         detail += f" (warnings: {'; '.join(deploy_warnings)})"
     raise HTTPException(500, detail=detail)
@@ -14615,7 +14622,7 @@ def _compute_health_score(ss: dict, semantic_gap_result: dict | None = None) -> 
     # be an unreachable, misleading penalty; mark it N/A and drop its 2 pts from the max.
     mv_count = len(mv_entries)
     if mv_count == 0 and table_entries:
-        dimensions["metric_views"] = {"score": None, "max": 0, "detail": "N/A -- tables-only space"}
+        dimensions["metric_views"] = {"score": None, "max": 0, "detail": "N/A -- tables-only agent"}
         max_total -= 2
     elif mv_count >= 2:
         dimensions["metric_views"] = {"score": 2, "max": 2, "detail": f"{mv_count} metric views"}
@@ -14631,7 +14638,7 @@ def _compute_health_score(ss: dict, semantic_gap_result: dict | None = None) -> 
     # values if somehow present.
     oversized = sum(1 for f in filters_list if len(str(f.get("sql", ""))) > 500)
     if mv_only and not oversized:
-        dimensions["filter_quality"] = {"score": None, "max": 0, "detail": "N/A -- metric-view space"}
+        dimensions["filter_quality"] = {"score": None, "max": 0, "detail": "N/A -- metric-view agent"}
         max_total -= 2
     elif oversized:
         dimensions["filter_quality"] = {"score": 0, "max": 2, "detail": f"{oversized} filters contain document-length SQL values"}
@@ -15223,7 +15230,7 @@ def get_genie_space_version(space_id: str, version: int):
         timeout=15,
     )
     if not rows:
-        raise HTTPException(404, detail=f"Version {version} not found for space {space_id}")
+        raise HTTPException(404, detail=f"Version {version} not found for agent {space_id}")
     row = rows[0]
     ss = _parse_serialized_space(row.get("serialized_space_json", "{}"))
     return {"version": row["version"], "title": row.get("title"), "serialized_space": ss, "updated_at": row.get("updated_at"), "updated_by": row.get("updated_by")}
@@ -15243,7 +15250,7 @@ def get_genie_space_live(space_id: str):
             "serialized_space": ss,
         }
     except Exception as e:
-        raise HTTPException(502, detail=f"Failed to fetch live space: {e}")
+        raise HTTPException(502, detail=f"Failed to fetch live agent: {e}")
 
 
 # ---------------------------------------------------------------------------
@@ -15394,7 +15401,7 @@ def get_genie_space_definition(space_id: str):
             "_debug": {"source": "live_api", "config_json_type": cj_type, "config_json_len": cj_len, "parsed_keys": list(ss.keys())[:10], "raw_resp_keys": list(resp.keys())[:15], "ss_raw_type": type(ss_raw).__name__, "backfilled": tracked_row is not None and bool(ss)},
         }
     except Exception as e:
-        raise HTTPException(404, detail=f"Could not load Genie space {space_id}: {e}")
+        raise HTTPException(404, detail=f"Could not load Genie Agent {space_id}: {e}")
 
 
 @app.delete("/api/genie/spaces/{space_id}")
@@ -16197,7 +16204,7 @@ def list_genie_available_spaces():
         spaces = puller.list_spaces()
     except Exception as e:
         logger.warning("list_genie_available_spaces failed: %s", e)
-        raise HTTPException(502, detail=f"Could not list Genie spaces: {e}")
+        raise HTTPException(502, detail=f"Could not list Genie Agents: {e}")
     return {"spaces": [
         {"space_id": s.get("space_id"), "title": s.get("title"),
          "description": (s.get("description") or "")[:300]}
@@ -16232,7 +16239,7 @@ def pull_genie_sql(req: PullGenieSQLRequest):
     except Exception as e:
         raise HTTPException(502, detail=f"Genie pull failed: {e}")
     if not rows:
-        return {"examples_written": 0, "message": "No curated SQL found in the selected space(s)."}
+        return {"examples_written": 0, "message": "No curated SQL found in the selected agent(s)."}
 
     # 2. Ensure the CDF table + upsert each exemplar via the Statement Execution
     #    API (idempotent on example_id -- re-pulls update in place).
