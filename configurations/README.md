@@ -127,7 +127,7 @@ ontology:
   validation:
     min_entity_confidence: 0.5    # Below this, entities are discarded
     max_entities_per_table: 3     # Cap on distinct entity types per table
-    classification_model: "databricks-claude-sonnet-4-6"
+    classification_model: "databricks-claude-sonnet-5-5"
 ```
 
 ### Tag key override

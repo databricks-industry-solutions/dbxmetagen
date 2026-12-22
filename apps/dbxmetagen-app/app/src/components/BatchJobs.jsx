@@ -87,10 +87,10 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
   const [computeMode, setComputeMode] = useState(null)
   const genMenuRef = useRef(null)
   const [importStatus, setImportStatus] = useState(null)
-  const [availableModels, setAvailableModels] = useState(['databricks-claude-sonnet-4-6', 'databricks-gpt-oss-120b'])
+  const [availableModels, setAvailableModels] = useState(['databricks-claude-sonnet-5-5', 'databricks-claude-sonnet-4-6', 'databricks-gpt-oss-120b'])
 
   const [settings, setSettings] = useState({
-    model: 'databricks-claude-sonnet-4-6',
+    model: 'databricks-claude-sonnet-5-5',
     sample_size: 5,
     columns_per_call: 10,
     comment_style: 'standard',

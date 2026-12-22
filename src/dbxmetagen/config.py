@@ -10,7 +10,7 @@ from dbxmetagen.user_utils import sanitize_user_identifier, get_current_user
 
 _logger = logging.getLogger(__name__)
 
-DEFAULT_CLASSIFICATION_MODEL = "databricks-claude-sonnet-4-6"
+DEFAULT_CLASSIFICATION_MODEL = "databricks-claude-sonnet-5-5"
 
 
 def _parse_bool(value):
@@ -167,6 +167,7 @@ class MetadataConfig:
             "custom_endpoint_secret_key",
             "build_knowledge_graph",
             "presidio_score_threshold",
+            "pi_scan_sample_size",
         ],
     }
     MODEL_PARAMS = {}
@@ -335,6 +336,7 @@ class MetadataConfig:
 
         self.columns_per_call = int(getattr(self, "columns_per_call", 5))
         self.sample_size = int(getattr(self, "sample_size", 5))
+        self.pi_scan_sample_size = int(getattr(self, "pi_scan_sample_size", 20) or 0)
         self.allow_data_in_comments = _parse_bool(
             getattr(self, "allow_data_in_comments", True)
         )
@@ -389,6 +391,17 @@ class MetadataConfig:
         if self.comment_style not in _VALID_COMMENT_STYLES:
             raise ValueError(
                 f"comment_style must be one of {_VALID_COMMENT_STYLES}, got '{self.comment_style}'"
+            )
+
+        # registered_model_name was never implemented: the code path that used it called a
+        # function that did not exist, so any non-default value crashed mid-run. Fail at
+        # config time instead and point at the setting that does work.
+        _rmn = str(getattr(self, "registered_model_name", "default") or "").strip()
+        if _rmn.lower() not in ("", "default", "none", "null"):
+            raise ValueError(
+                f"registered_model_name='{_rmn}' is not supported. Set 'model' to the serving "
+                "endpoint name instead; pay-per-token, provisioned throughput, custom and "
+                "external model endpoints all work there."
             )
 
         # Fallback for run_id if not provided via kwargs/YAML

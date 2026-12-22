@@ -2761,7 +2761,7 @@ def get_generated_metadata_data_aware(
     chat_response = None
     # Table-level lookups (tags, constraints, comment, KB, ontology, ...) are
     # fetched once and shared by every chunk's prompt.
-    table_context = TableContext()
+    table_context = TableContext(scan_pool=pool if config.mode == "pi" else None)
     for i, chunk_columns in enumerate(column_chunks):
         sampled_chunk = select_chunk_rows(pool, chunk_columns, int(config.sample_size))
         prompt = PromptFactory.create_prompt(
@@ -2782,10 +2782,7 @@ def get_generated_metadata_data_aware(
         # Building it can mean a WorkspaceClient + auth round trip; per-table rather
         # than per-run because the client holds a bearer token captured at init.
         if chat_response is None:
-            if config.registered_model_name != "default":
-                chat_response = call_registered_model(config)
-            else:
-                chat_response = MetadataGeneratorFactory.create_generator(config)
+            chat_response = MetadataGeneratorFactory.create_generator(config)
         response, _ = chat_response.get_responses(
             prompt_messages, prompt.prompt_content
         )

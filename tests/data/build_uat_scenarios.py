@@ -167,7 +167,7 @@ def invalid_credit_card() -> str:
 
 # Accumulators for gold-expectation tables (scenario builders append here).
 gold_fk = []          # (schema, src_table, src_col, dst_table, dst_col, expect_is_fk)
-gold_pi = []          # (schema, table, column, expected_type)  expected_type in {pi,phi,pci,None}
+gold_pi = []          # (schema, table, column, expected_type)  expected_type in {pi,phi,pci,medical_information,None}
 gold_domain = []      # (schema, table, expected_domain, expected_subdomain, notes)
 scenario_readmes = {} # schema -> list[(topic, detail)]
 
@@ -739,8 +739,47 @@ def build_pii():
         "amount": round(random.uniform(1, 5000), 2),
     } for i in range(1, n + 1)])
 
+    # order_catalog: business data shaped like PII (false-positive traps), plus two
+    # hard positives -- a name embedded in ~5% of free-text notes, and emails in an
+    # opaquely named column. Each trap mirrors a pattern that used to flag:
+    #   order_status  8-letter all-caps words   -> matched the SWIFT regex
+    #   sku           A12.3                     -> matched the diagnosis-code regex as PHI
+    #   vendor_ref    ABC123456789              -> matched the health-insurance regex as PHI
+    #   product_name  "<Surname> Desk Lamp"     -> spaCy PERSON
+    #   ship_country / ship_state / vendor_website -> spaCy LOCATION / URL
+    letters = "ABCDEFGHJKLMNPRSTVWXYZ"
+    statuses = ["COMPLETE", "INVOICED", "REFUNDED", "SHIPPED", "PENDING", "RETURNED"]
+    items = ["Desk Lamp", "Water Bottle", "Running Socks", "Office Chair", "Backpack"]
+
+    def _note():
+        if random.random() < 0.05:
+            return f"Spoke with {fake.name()} about the delayed shipment"
+        return random.choice([
+            "Replacement shipped, no further action",
+            "Left voicemail re: delayed order",
+            "Warranty question, will call back",
+            "Address verified by carrier",
+        ])
+
+    order_catalog = pd.DataFrame([{
+        "order_id": i,
+        "order_status": random.choice(statuses),
+        "sku": f"{random.choice(letters)}{random.randint(10, 99)}.{random.randint(0, 9)}",
+        "vendor_ref": "".join(random.choice(letters) for _ in range(3))
+        + f"{random.randint(0, 999999999):09d}",
+        "product_name": f"{fake.last_name()} {random.choice(items)}",
+        "brand": fake.company(),
+        "ship_country": fake.country(),
+        "ship_state": fake.state_abbr(),
+        "vendor_website": fake.url(),
+        "ticket_uuid": str(fake.uuid4()),
+        "support_notes": _note(),
+        "contact": f"{fake.user_name()}@example.com",
+    } for i in range(1, n + 1)])
+
     write_pandas(patients, schema, "patients")
     write_pandas(payments, schema, "payments")
+    write_pandas(order_catalog, schema, "order_catalog")
 
     pi_map = {
         ("patients", "patient_name"): "pi",
@@ -750,7 +789,9 @@ def build_pii():
         ("patients", "date_of_birth"): "pi",
         ("patients", "home_address"): "pi",
         ("patients", "mrn"): "phi",
-        ("patients", "icd10_code"): "phi",
+        # Diagnosis codes alone are medical_information at column level (prompt rule 8,
+        # pi_classification_rules); the table becomes PHI via the identifier columns.
+        ("patients", "icd10_code"): "medical_information",
         ("patients", "survey_id"): "None",       # TRAP: looks like SSN, must stay None
         ("patients", "patient_id"): "None",
         ("payments", "cardholder_name"): "pi",
@@ -762,6 +803,18 @@ def build_pii():
         ("payments", "amount"): "None",          # TRAP: plain numeric
         ("payments", "payment_id"): "None",
         ("payments", "expiry"): "pci",
+        ("order_catalog", "order_id"): "None",
+        ("order_catalog", "order_status"): "None",    # TRAP: SWIFT-shaped words
+        ("order_catalog", "sku"): "None",             # TRAP: ICD-10-shaped
+        ("order_catalog", "vendor_ref"): "None",      # TRAP: insurance-ID-shaped
+        ("order_catalog", "product_name"): "None",    # TRAP: surname-led product names
+        ("order_catalog", "brand"): "None",           # TRAP: company names
+        ("order_catalog", "ship_country"): "None",    # TRAP: country alone is not PII
+        ("order_catalog", "ship_state"): "None",      # TRAP: state alone is not PII
+        ("order_catalog", "vendor_website"): "None",  # TRAP: company URLs
+        ("order_catalog", "ticket_uuid"): "None",
+        ("order_catalog", "support_notes"): "pi",     # HARD POSITIVE: name in ~5% of rows
+        ("order_catalog", "contact"): "pi",           # HARD POSITIVE: emails, opaque name
     }
     for (t, c), typ in pi_map.items():
         gold_pi.append((schema, t, c, typ))
@@ -774,6 +827,8 @@ def build_pii():
     readme(schema, "flag", "payments: card_number/cvv/expiry/iban/swift=PCI (card is Luhn-valid)")
     readme(schema, "trap", "patients.survey_id (sequential 9-digit) must NOT flag as SSN")
     readme(schema, "trap", "payments.order_ref (Luhn-INVALID) must NOT flag as card; amount stays None")
+    readme(schema, "trap", "order_catalog: status/sku/vendor_ref/product_name/brand/country/state/website/uuid must stay None")
+    readme(schema, "flag", "order_catalog.support_notes (name in ~5% of rows) and .contact (emails) = PI")
 
 
 if "uat_pii" not in skip_scenarios:

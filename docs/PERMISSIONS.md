@@ -101,7 +101,7 @@ The user or service principal that **owns** the jobs needs:
 | Resource | Permission | Why |
 |----------|-----------|-----|
 | Target catalog / schema | `CREATE TABLE`, `ALTER TABLE`, `SET TAGS`, `SELECT`, `MODIFY` | Metadata generation creates tables, writes results, applies DDL and UC tags |
-| Model serving endpoint | Access to the configured `AI_QUERY` model (e.g. `databricks-claude-sonnet-4-6`) | LLM calls for metadata, domain classification, ontology, FK judgment |
+| Model serving endpoint | Access to the configured `AI_QUERY` model (e.g. `databricks-claude-sonnet-5-5`) | LLM calls for metadata, domain classification, ontology, FK judgment |
 | Source tables (if different catalog) | `SELECT` | Reading sample data from tables being documented |
 
 In most setups the deployer is a catalog admin on the metadata catalog, which covers these automatically. If the deployer is **not** a catalog admin, the grants above must be applied explicitly.

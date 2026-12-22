@@ -11,9 +11,9 @@ Most important settings in `variables.yml`:
 - `disable_medical_information_value`: Treat all medical data as PHI
 
 **Model & Performance:**
-- `model`: LLM endpoint (recommend `databricks-claude-sonnet-4-6`)
+- `model`: LLM endpoint (default `databricks-claude-sonnet-5-5`; `databricks-claude-sonnet-4-6` is still supported)
 - `columns_per_call`: Columns per LLM call (default 20; 5-10 for richer per-column context)
-- `temperature`: Model creativity (0.1 for consistency)
+- `temperature`: Model creativity (0.1 for consistency). Not sent to Claude 5.x endpoints, which reject it
 - `max_tokens`: Maximum output length
 
 **Workflow:**
@@ -40,7 +40,7 @@ Most important settings in `variables.yml`:
 | include_possible_data_fields_in_metadata | Include min/max (may leak PII) | true |
 | disable_medical_information_value | Treat medical data as PHI | false |
 | solo_medical_identifier | MRN classification (pii or phi) | pii |
-| model | LLM endpoint | databricks-claude-sonnet-4-6 |
+| model | LLM endpoint | databricks-claude-sonnet-5-5 |
 | temperature | Model temperature | 0.1 |
 | max_tokens | Maximum output tokens | 8192 |
 | max_prompt_length | Maximum prompt length | 16384 |
