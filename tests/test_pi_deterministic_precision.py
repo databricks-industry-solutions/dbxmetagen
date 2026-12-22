@@ -152,6 +152,13 @@ class TestEvidenceRendering:
         assert "- amount: no detections" in out
         assert "ground truth" not in out
 
+    def test_free_text_person_is_marked(self):
+        res = {"column": "notes", "evidence": "moderate", "n_values": 20, "entities": [
+            {"type": "PERSON", "hits": 16, "kind": "context", "meets_support": True,
+             "in_free_text": True},
+        ]}
+        assert "PERSON 16/20 values (NER/context hint, in free text)" in format_column_evidence(res)
+
     @pytest.mark.parametrize("empty", ["", None, [], {}])
     def test_empty_is_blank(self, empty):
         assert format_pi_evidence(empty) == ""
@@ -217,6 +224,17 @@ class TestPIPromptText:
         assert "ground truth" not in src.replace("not ground truth", "")
         assert "Trust Presidio" not in src
         assert "NER/context hint" in src
+
+    def test_common_false_positive_rule_keeps_person_issued_ids(self):
+        import inspect
+        from dbxmetagen.prompts import PIPrompt
+
+        src = inspect.getsource(PIPrompt.create_prompt_template)
+        assert "Internal keys" in src
+        assert "opaque customer or patient keys" not in src
+        # The carve-out that protects recall must stay next to the internal-key rule.
+        for kept in ("SSN", "medical record number", "insurance member ID", "bank account number"):
+            assert kept in src
 
 
 # ---------------------------------------------------------------------------
@@ -322,6 +340,14 @@ class TestRealEngine:
         assert swift and swift[0]["hits"] == 2 and not swift[0]["meets_support"], ev
         assert ev["evidence"] == "weak"
 
+    def test_person_in_sentences_flags_free_text(self, analyzer):
+        ev = _evidence(analyzer, "adjuster_notes", [
+            "Pended for medical review", "Paid per contract",
+            "Spoke with member Jane Doe re: denied claim, appeal pending",
+        ])
+        person = [e for e in ev["entities"] if e["type"] == "PERSON"]
+        assert person and person[0]["in_free_text"], ev
+
     def test_entities_never_carry_values(self, analyzer):
         ev = _evidence(analyzer, "email", ["secret.person@example.com"])
         assert "secret.person" not in json.dumps(ev)
@@ -341,6 +367,7 @@ class TestBenchmarkSpec:
     def test_every_label_is_valid(self):
         for row in bench.gold_rows():
             assert row["kind"] in {"positive", "trap", "medical", "ambiguous"}, row
+            assert row["split"] in {"dev", "holdout"}, row
             accepted = set(row["accepted"].split("|"))
             assert accepted <= _VALID_TYPES, row
             if row["kind"] == "positive":

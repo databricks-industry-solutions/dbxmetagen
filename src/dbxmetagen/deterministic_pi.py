@@ -495,6 +495,9 @@ def analyze_column_evidence(
             "max_score": round(max_score[etype], 2),
             "kind": kind,
             "meets_support": meets,
+            # NER inside sentences is far more reliable than on single tokens; the LLM
+            # needs to know, because its 5-row sample often shows none of these rows.
+            "in_free_text": text_hits.get(etype, 0) > 0,
         })
     if strong_cats:
         evidence = "strong"
@@ -628,7 +631,8 @@ def format_column_evidence(res: Dict[str, Any]) -> str:
             "context": "NER/context hint",
         }.get(e.get("kind"), e.get("kind", ""))
         support = "" if e.get("meets_support") else ", below support"
-        parts.append(f"{e['type']} {e['hits']}/{n} values ({label}{support})")
+        free_text = ", in free text" if e.get("kind") == "context" and e.get("in_free_text") else ""
+        parts.append(f"{e['type']} {e['hits']}/{n} values ({label}{free_text}{support})")
     return f"{res.get('evidence', 'unknown')} evidence: " + "; ".join(parts)
 
 
