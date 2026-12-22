@@ -24,7 +24,8 @@ const BUNDLE_LS_KEY = 'dbxmetagen_ontologyBundle'
  *   runningAction             - from useJobRunner (this panel uses actionKey 'pipeline')
  *   runHistory                - from useJobRunner; used to detect run completion
  *   pipelineStats             - foundation stats (for the "core metadata present" hint)
- *   useServerless, onServerlessChange - lifted serverless toggle (shared with core gen)
+ *   useServerless, onServerlessChange - lifted serverless toggle (state kept in SemanticLayer;
+ *     shown and honored only when compute_mode is 'all')
  *   onCompleted()             - fired once when the started pipeline run reaches a
  *                               terminal SUCCESS state (used to refresh the gate)
  *   variant                   - 'gate' (compact, default) | 'full'
@@ -105,11 +106,13 @@ export default function AdvancedPipelinePanel({
   }, [])
 
   // Deployed twin job set; the toggle only exists when both pipelines were deployed ('all').
-  const [computeMode, setComputeMode] = useState('all')
+  // null until /api/config answers, so the toggle doesn't flash on load in single-mode deploys.
+  const [computeMode, setComputeMode] = useState(null)
   const serverless = computeMode === 'all' ? useServerless : computeMode !== 'classic'
 
   useEffect(() => {
     cachedFetchObj('/api/config', {}, TTL.CONFIG).then(({ data: cfg }) => {
+      setComputeMode(cfg?.compute_mode || 'all')  // config failed -> old behavior (toggle shown)
       if (!cfg) return
       setConfig(prev => ({
         model: cfg.model ?? prev.model,
@@ -121,7 +124,6 @@ export default function AdvancedPipelinePanel({
       // Seed apply_ddl / federation_mode from config too (the old form did this).
       if (typeof cfg.apply_ddl === 'boolean') setApplyDdl(cfg.apply_ddl)
       if (typeof cfg.federation_mode === 'boolean') setFederationMode(cfg.federation_mode)
-      setComputeMode(cfg.compute_mode || 'all')
     })
   }, [])
 

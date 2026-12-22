@@ -83,7 +83,8 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
   const [skipKbEnrich, setSkipKbEnrich] = useState(false)
   // Deployed twin job set (/api/config compute_mode). Only 'all' has both, so only then
   // is the per-run serverless toggle shown; otherwise the mode fixes use_serverless.
-  const [computeMode, setComputeMode] = useState('all')
+  // null until /api/config answers, so the toggle doesn't flash on load in single-mode deploys.
+  const [computeMode, setComputeMode] = useState(null)
   const genMenuRef = useRef(null)
   const [importStatus, setImportStatus] = useState(null)
   const [availableModels, setAvailableModels] = useState(['databricks-claude-sonnet-4-6', 'databricks-gpt-oss-120b'])
@@ -235,6 +236,7 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
     // Job list + run history are loaded/polled by useJobRunner.
     cachedFetchObj('/api/config', {}, TTL.CONFIG).then(({ data: cfg, error: cfgErr }) => {
       if (cfgErr) setError(prev => prev ? `${prev} | Config: ${cfgErr}` : `Config load failed: ${cfgErr}`)
+      setComputeMode(cfg?.compute_mode || 'all')  // config failed -> old behavior (toggle shown)
       if (cfg) {
         setCatalogName(cfg.catalog_name || '')
         setSchemaName(cfg.schema_name || '')
@@ -251,7 +253,6 @@ export default function BatchJobs({ onNavigate, pipelineStats }) {
             build_kb_after: cfg.compute_mode !== 'classic' ? true : prev.build_kb_after,
           } : {}),
         }))
-        setComputeMode(cfg.compute_mode || 'all')
         setApplyDdl(cfg.apply_ddl ?? false)
         setFederationMode(cfg.federation_mode ?? false)
         if (Array.isArray(cfg.available_models) && cfg.available_models.length) setAvailableModels(cfg.available_models)
