@@ -156,7 +156,7 @@ Use this checklist when validating a new release before merging to `main`. Copy 
 - [ ] `consumer-guide.md` is present and tracked
 - [ ] Quickstart docs match the current deployment flow
 - [ ] Common troubleshooting scenarios are documented
-- [ ] Version is consistent across `pyproject.toml`, `__version__`, `package.json`, `package-lock.json`, and the FastAPI app
+- [ ] Version is consistent across `pyproject.toml`, `__version__`, `package.json`, and the FastAPI app
 
 ## 17. Key Regressions to Watch
 
